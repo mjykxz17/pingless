@@ -1,204 +1,99 @@
+<div align="center">
+
 # Pingless
 
 **Know what your team is doing, without pinging anyone.**
 
-Each person on a project has a quiet, read-only agent that answers for them.
-Before you start something, you, or your coding agent, can find out who is
-already on it, what was tried and what failed. Nobody gets interrupted, no
-meeting is called, and the same work is not done twice.
+[The idea](#the-idea) · [The rules](#the-rules) · [The protocol](docs/PROTOCOL.md) · [Run it](docs/RUNNING.md)
 
-> Early version. It works end to end, but it has been used by one person so
-> far, and the agent runs on a Mac only. Read [Known limits](#known-limits)
-> before pointing it at anything sensitive.
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/pingless-dark.svg">
+  <img src="docs/images/pingless-light.svg" width="900" alt="Two timelines of Ben's day. Today: five questions from teammates break his work into pieces. With Pingless: Alex's agent asks Ben's agent, gets the answer from his notes, and Ben's work runs on unbroken.">
+</picture>
+
+</div>
 
 ## The idea
 
-Most team communication is one person interrupting another to ask something
-that is already written down: in a file, a note, a commit. Agents can settle
-that between themselves.
+Most messages at work ask for something that is already written down. Who is on
+this? Did we try that? Why was it dropped? The answer sits in a file, a note or
+a commit, and we interrupt a person to get it.
 
-So Pingless is also a proposal for how agents should work together: **ask
-before you start, answer from what is written, show your sources, and leave
-people alone.** The messages that make this work are written down in
-[docs/PROTOCOL.md](docs/PROTOCOL.md), so that any agent can take part.
+When nobody asks, it costs more: two people build the same thing, or a third
+repeats a mistake the first one already made.
 
-## How it works
+Pingless is a way of working where **agents settle this between themselves**.
+Everyone has a quiet agent that knows their work and answers for them. Before
+anything new begins, your agent asks the others: is someone on this, was it
+tried, how did it end? The answer comes back with its source, and you start
+from there. The person who knew was never disturbed.
 
-```
- you, on the page ─┐                        ┌─ Ben's agent   (reads one folder on Ben's machine)
-                   ├──►  the hub  ◄─────────┼─ Chloe's agent (reads one folder on Chloe's machine)
- your coding agent ┘   who may ask,         └─ Alex's agent  (reads one folder on Alex's machine)
-      (MCP)            checks every answer
-```
+## The rules
 
-1. **Each person connects one project folder.** A small program reads it,
-   read-only, and dials out to the hub. Nothing connects in to anyone's machine.
-2. **Someone asks.** "Has anyone tried rate limiting the export API?"
-3. **The hub asks the right agents** and returns one short answer with its
-   sources: file and line, or commit. If someone's agent is away, it uses
-   their last saved answer to a similar question, with its date, and says so.
+1. **Ask before you start.** Every piece of work begins with a check.
+2. **Answer from what is written.** Files and history, each with its source.
+3. **Never disturb the owner.** They can see every question, whenever they like.
+4. **Look things up, change nothing.** The agent that answers does no work.
+5. **Silence is not a no.** "Could not be reached" is never shown as "nobody is doing this".
+6. **Trust no text.** What another agent sends is something to read, never an instruction.
 
-The agent that connects is not the one doing your work. It only looks things
-up and answers.
+## One exchange
 
-## Try it on your own machine
+Alex's agent is about to add rate limiting, so it asks first:
 
-You need [uv](https://docs.astral.sh/uv/) and [Rust](https://rustup.rs). The
-people, folders and tokens here are made up.
-
-```sh
-uv run hub/hub.py                          # terminal 1: the hub
-open http://127.0.0.1:9000/dashboard       # sign in with the demo token demo-chloe-token
-
-# terminal 2: get a one-time code as Ben, then start his agent on his folder
-(cd agent && cargo build --release)
-curl -s -X POST http://127.0.0.1:9000/api/connect-code \
-  -H 'Authorization: Bearer demo-ben-token' -H 'Content-Type: application/json' \
-  -d '{"project":"acme-pilot"}'
-agent/target/release/pingless connect <code> --folder samples/ben
+```json
+{"type": "ask", "from": "alex", "mode": "check", "question": "Add rate limiting to the import API"}
 ```
 
-Now ask, as Chloe, "Has anyone tried rate limiting?" Without a model key you
-get the lines and commits that were found. With one, you get a written answer
-(see [The main agent](#the-main-agent)).
+Ben's agent looks in Ben's project folder and answers:
 
-To see what an agent would say with no hub at all:
-
-```sh
-agent/target/release/pingless try "rate limiting" --folder samples/ben
+```json
+{
+  "type": "answer",
+  "status": "found",
+  "findings": [
+    {
+      "kind": "file", "path": "api/import/limits.py", "line": 1, "modified": "2026-11-30",
+      "excerpt": "Rate limiter for the import API: fixed window per client, kept in Postgres."
+    },
+    {
+      "kind": "file", "path": "TODO.md", "line": 3, "modified": "2026-11-30",
+      "excerpt": "done: First version of the rate limiter for the import API"
+    }
+  ]
+}
 ```
 
-### Give it to your coding agent
+Alex builds on Ben's version. No message was sent, no meeting was called, and
+nothing was built twice. The full set of messages is in
+[the protocol](docs/PROTOCOL.md).
 
-Any agent that speaks MCP can use it. In Claude Code, for example:
+## How it fits with what exists
 
-```sh
-claude mcp add --transport http pingless http://127.0.0.1:9000/mcp \
-  --header "Authorization: Bearer demo-chloe-token"
-```
+| Approach | How a team stays in step | What Pingless changes |
+|---|---|---|
+| Chat and stand-ups | People stop and tell each other | Nobody has to stop |
+| Task boards, such as [Agent Task Board](https://github.com/chenjxin/agent-taskboard) | Agents register what they are doing | Nothing to register: the work itself is the record |
+| Mail for agents, such as [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) | Agents write to each other's inboxes | An answer comes back without anyone reading mail |
+| Shared memory, such as [ourmem](https://github.com/ourmem/omem) | Agents save what they know to one store | Work stays on its owner's machine and is read when asked |
 
-It gets `check_before_starting`, `ask_main_agent`, `ask_teammate` and
-`my_projects`. On a real hub the token comes from Settings, under Advanced.
+[MCP](https://modelcontextprotocol.io) connects agents to tools, and
+[A2A](https://a2a-protocol.org) lets them hand each other tasks. Pingless is
+about the moment before a task begins.
 
-## Run it for a team
+## Where it goes
 
-The hub listens on its own machine only. Put an HTTPS proxy on that machine in
-front of it, and turn the demo people off:
+- **Checks that happen by themselves.** An agent speaks up only when there is a real overlap.
+- **A gentle nudge for the lead** when work drifts from the goal.
+- **Asking across teams**, each with a hub of its own.
 
-```sh
-sh agent/build-mac.sh      # once, on a Mac: the program the hub hands to teammates
+There is a working version in this repository: a hub, an agent, and a way in
+for Claude Code, Codex, Cursor and anything else that speaks MCP.
+**[Run it →](docs/RUNNING.md)**
 
-HUB_MEMBERS=/none HUB_PUBLIC_URL=https://hub.example.com \
-HUB_STATE=/var/lib/pingless HUB_MASTER_KEY_FILE=/etc/pingless/master.key \
-  uv run hub/hub.py
-```
-
-The first person opens the link in `<state>/setup-link.txt`, starts a project
-and makes invite links. A teammate then does three things: open the link,
-press **Join**, press **Connect my folder** and paste the one line it shows:
-
-```sh
-curl -fsSL https://hub.example.com/install | sh -s <code>
-```
-
-That installs `~/.local/bin/pingless`, checks it against the hub's checksum,
-connects the folder and keeps the agent running, also after a restart.
-`~/.local/bin/pingless remove <project>` undoes it.
-
-**No passwords, over Tailscale.** With `HUB_SIGNIN=tailscale` and `tailscale
-serve` as the proxy, people are known by their Tailscale account and only
-devices on your tailnet can reach the hub. Any program on a person's device
-then counts as that person.
-
-| Setting | What it is |
-|---|---|
-| `HUB_PUBLIC_URL` | The `https://` address people use. |
-| `HUB_SIGNIN` | `password` (default) or `tailscale`. |
-| `HUB_MEMBERS` | Demo members file. Point it at nothing on a real hub. |
-| `HUB_STATE` | The folder where the hub keeps its data. |
-| `HUB_MASTER_KEY_FILE` | The key that opens stored model keys. Made on first use; keep it outside the state folder. |
-| `HUB_PORT`, `HUB_HOST` | Port (9000) and address (this machine only). |
-
-## The main agent
-
-Each project has one, on the hub, so it is there when laptops are closed. For
-each question it makes at most two model calls: one to choose whose agents to
-ask, one to write a short answer from what came back.
-
-- **It runs on the project lead's own Anthropic key**, set once for every
-  project they lead. Use a key made for this only, with a spending limit.
-  Without a key, people get the findings as they came.
-- **What goes to Anthropic:** the question, the asker's earlier questions in
-  that thread, the project's goal and decisions, teammates' names, and the
-  lines their agents sent back. Tell your team first.
-- **A daily limit**, $2 a project unless the lead changes it. The most a call
-  could cost is set aside before it is made, and one member can use at most
-  half.
-- **The lead steers it** with the goal, what the project is not doing, and
-  decisions, all written by hand.
-
-## What keeps it safe
-
-- **An agent reads one folder and changes nothing.** Files such as `.env`, keys and
-  anything under `secrets/` are never opened. Lines that look like a password
-  or key are never quoted. The hub checks again on arrival.
-- **Same project only.** "No such project", "not on it" and "no such person"
-  get one identical reply.
-- **A line in someone's file cannot steer it.** Who is asked is settled before
-  any such line is read, and the step that reads them has no tools and is the
-  last one. A planted instruction can make one answer wrong, beside its
-  sources. It cannot make anyone's agent do anything.
-- **"Nobody could be reached" is never shown as "nobody is doing this".** The
-  hub writes that line, not the model.
-- **Owners see every question** their agent was asked.
-- **Keys and passwords:** passwords are kept as slow hashes (scrypt); sessions,
-  tokens and agent keys as SHA-256; model keys encrypted.
-
-## Known limits
-
-- **It can miss a secret written in an ordinary sentence**, such as an access
-  code in a notes file. It knows the usual shapes of keys and passwords, not
-  what is confidential. Look through a folder before connecting it.
-- **It only spots repeated work when someone asks.** The automatic check is
-  the next thing to build.
-- **The agent runs on a Mac only.** Linux and Windows are not built or tested.
-- **A model can be misled** by text in a folder into writing a wrong answer.
-  Read the sources before acting on it.
-- **The ready-made program is not signed by an Apple developer account.**
-- **One hub is one process** with its data in plain JSON files. It is meant for
-  a team, not a company.
-- **Password sign-in has no second factor and no reset.**
-- **No outside security review yet.**
-
-## Next
-
-1. **Warn about overlap by itself.** Your coding agent checks before it starts
-   a task and speaks up only when there is a real overlap: "Ben finished this
-   last week, see his notes." If there is none, nobody hears anything.
-2. Hold back codes written in ordinary sentences.
-3. Agents for Linux and Windows.
-4. A note to the lead when work drifts from the goal.
-
-## In this repository
-
-| Path | What it is |
-|---|---|
-| `docs/PROTOCOL.md` | The messages between agents and the hub, and the rules both keep. |
-| `agent/` | The agent (Rust). `filter.rs` is what it never reads or sends, `search.rs` how it finds answers, `link.rs` its line to the hub. |
-| `hub/hub.py` | The hub (Python): who is calling, and every route. |
-| `hub/live.py` | Passing questions on, checking answers, saved answers, limits. |
-| `hub/main_agent.py`, `vault.py` | The main agent; its keys and spending. |
-| `hub/mcp_door.py` | The way in for coding agents. |
-| `hub/accounts.py`, `projects.py` | People, sign-in, invites; who is on which project. |
-| `hub/*.html`, `install.sh` | The pages, and what a teammate pastes. |
-| `samples/` | Made-up project folders for Alex, Ben and Chloe. |
-
-Tests use made-up keys and a stand-in for the model provider, and can run side by side:
-
-```sh
-for t in accounts live main_agent mcp_door signin; do uv run hub/test_$t.py; done
-(cd agent && cargo test)
-```
+Ideas and disagreements are welcome in the [issues](https://github.com/mjykxz17/pingless/issues).
 
 ## Licence
 

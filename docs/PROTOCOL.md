@@ -1,7 +1,6 @@
 # The Pingless protocol
 
-**Draft 0.1.** This describes what the code in this repository does today.
-Nobody else implements it yet, and it will change.
+**Draft 0.1.** The code in this repository implements it.
 
 It lets agents settle "who is on this, and what has been tried?" between
 themselves, so that people do not have to interrupt each other to find out.

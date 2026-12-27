@@ -39,7 +39,7 @@ HUB_PUBLIC_URL to the address people use (https://...). The hub itself stays on 
 Every request has a ceiling on the size of its body, checked before the body
 is read, and every question counts against the asker's one budget (live.py).
 
-The tokens in members.json are demo values that anyone can read in the README.
+The tokens in members.json are demo values that anyone can read in docs/RUNNING.md.
 While any of them is in use the hub answers on this machine only: it will not
 start on another address or with HUB_PUBLIC_URL set, and it turns away a request
 that arrived any other way.
