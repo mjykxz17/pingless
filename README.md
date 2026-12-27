@@ -44,7 +44,10 @@ from there. The person who knew was never disturbed.
 Alex's agent is about to add rate limiting, so it asks first:
 
 ```json
-{"type": "ask", "from": "alex", "mode": "check", "question": "Add rate limiting to the import API"}
+{
+  "type": "ask", "from": "alex", "mode": "check",
+  "question": "Add rate limiting to the import API"
+}
 ```
 
 Ben's agent looks in Ben's project folder and answers:
@@ -56,7 +59,7 @@ Ben's agent looks in Ben's project folder and answers:
   "findings": [
     {
       "kind": "file", "path": "api/import/limits.py", "line": 1, "modified": "2026-11-30",
-      "excerpt": "Rate limiter for the import API: fixed window per client, kept in Postgres."
+      "excerpt": "Rate limiter for the import API: fixed window per client, …"
     },
     {
       "kind": "file", "path": "TODO.md", "line": 3, "modified": "2026-11-30",
