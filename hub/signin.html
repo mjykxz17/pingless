@@ -1,0 +1,242 @@
+<title>Sign in · Pingless</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* The sign-in page: a name, a password, one button. Same look as dashboard.html. */
+:root {
+  --bg: #f2f5f4; --surface: #ffffff; --ink: #17211f; --muted: #55635f;
+  --line: #d7deda; --field-line: #7b8a85; --chip: #e7ecea;
+  --accent: #0e6658; --accent-ink: #ffffff; --accent-soft: #e2f0ed;
+  --blocked: #a53b26; --blocked-bg: #fbece7;
+  --font-text: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-data: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111716; --surface: #19211f; --ink: #e5ecea; --muted: #9baba7;
+    --line: #2a3532; --field-line: #72827d; --chip: #222c29;
+    --accent: #56c6b0; --accent-ink: #05211c; --accent-soft: #17302b;
+    --blocked: #f0937c; --blocked-bg: #33201b;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111716; --surface: #19211f; --ink: #e5ecea; --muted: #9baba7;
+  --line: #2a3532; --field-line: #72827d; --chip: #222c29;
+  --accent: #56c6b0; --accent-ink: #05211c; --accent-soft: #17302b;
+  --blocked: #f0937c; --blocked-bg: #33201b;
+  color-scheme: dark;
+}
+
+body { margin: 0; background: var(--bg); }
+[hidden] { display: none !important; }
+.app { font-family: var(--font-text); color: var(--ink); background: var(--bg); font-size: 15px; line-height: 1.5; min-height: 100vh; box-sizing: border-box; overflow-wrap: anywhere; }
+.app *, .app *::before, .app *::after { box-sizing: border-box; }
+.app h1, .app h2, .app p, .app form { margin: 0; }
+.app :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.h1 { font-size: clamp(24px, 4.6vw, 28px); font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; text-wrap: balance; }
+.lede { font-size: 16px; color: var(--muted); max-width: 62ch; }
+.help { font-size: 13px; color: var(--muted); max-width: 70ch; }
+.error { color: var(--blocked); font-size: 14px; }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--field-line); background: var(--surface); color: var(--ink); font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn.wide { width: 100%; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.label { font-size: 14px; font-weight: 500; }
+.input { min-height: 44px; padding: 0 12px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--surface); font: inherit; font-size: 16px; color: var(--ink); width: 100%; min-width: 0; }
+.input[aria-invalid="true"] { border-color: var(--blocked); }
+
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 17px; }
+.mark { width: 14px; height: 14px; border: 3px solid var(--accent); border-radius: 50%; flex: none; }
+.center { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 32px 16px; }
+.intro { max-width: 560px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.signin { width: 100%; max-width: 420px; padding: 24px; display: flex; flex-direction: column; gap: 14px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .app *, .app *::before, .app *::after { animation: none !important; transition: none !important; }
+}
+</style>
+
+<div class="app">
+  <main class="center">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Pingless</div>
+    <div class="intro">
+      <h1 class="h1">Sign in</h1>
+      <p class="lede">See what everyone on your project is doing, and ask their agents.</p>
+    </div>
+
+    <form class="card signin" id="signin" method="post" novalidate>
+      <div class="field">
+        <label class="label" for="name">Name</label>
+        <input class="input" id="name" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label class="label" for="password">Password</label>
+        <input class="input" id="password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <p class="error" id="signin-error" role="alert" hidden></p>
+      <button class="btn primary wide" id="signin-go" type="submit">Sign in</button>
+      <p class="help">No account? Ask your project manager for an invite link.</p>
+    </form>
+
+    <form class="card signin" id="demo" method="post" novalidate hidden>
+      <div class="field">
+        <label class="label" for="demo-token">Demo token</label>
+        <input class="input" id="demo-token" name="demo-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      </div>
+      <p class="error" id="demo-error" role="alert" hidden></p>
+      <button class="btn wide" id="demo-go" type="submit">Sign in with a demo token</button>
+      <p class="help">This hub is running with demo tokens, on its own machine only.</p>
+    </form>
+  </main>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// Safety rules for this file (the same ones dashboard.html keeps).
+//   1. Text from the hub reaches the page only through text() and textContent.
+//      Nothing here parses a string as HTML.
+//   2. The password and the demo token go from their field into one same-origin
+//      request and nowhere else: not into storage, the address, or the console.
+//   3. The session is a cookie this page cannot read. Nothing secret is stored here.
+
+const $ = (id) => document.getElementById(id);
+// Opened as /signin#join, the person goes back to the join page afterwards.
+const NEXT = location.hash === '#join' ? '/join' : '/dashboard';
+const NAME_OK = /^[a-z0-9][a-z0-9_.-]{1,31}$/;
+const REQUEST_TIMEOUT_MS = 30000;
+const BIDI = /[\u{61c}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]/gu;
+const CONTROL = /[\x00-\x1f\x7f-\x9f\u{2028}\u{2029}]/gu;
+
+/** One line of hub text, made fit to show. Anything that is not a string becomes ''. */
+function text(value, max = 300) {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(BIDI, '').replace(CONTROL, ' ');
+  return clean.length > max ? clean.slice(0, max - 1) + '…' : clean;
+}
+function say(node, words) { node.textContent = words; node.hidden = !words; }
+function on(node, event, handler) { node.addEventListener(event, handler); return node; }
+function plural(n, one, many) { return n === 1 ? one : many; }
+function waitWords(seconds) {
+  if (!seconds) return 'a moment';
+  return seconds < 90 ? seconds + ' ' + plural(seconds, 'second', 'seconds') : Math.ceil(seconds / 60) + ' minutes';
+}
+
+/** One same-origin call. Gives {status, data, wait}; status 0 means the hub was not reached. */
+async function call(path, body) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'same-origin',
+      signal: stop.signal,
+    });
+    let data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) data = {};
+    const header = Number(response.headers.get('Retry-After'));
+    const wait = Math.min(Math.max(Math.ceil(header > 0 ? header : Number(data.retry_after) || 0), 0), 3600);
+    return { status: response.status, data, wait };
+  } catch (error) {
+    return { status: 0, data: {}, wait: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** What to tell the person when a sign-in did not work. */
+function trouble(reply, fallback) {
+  if (reply.status === 0) return 'Cannot reach the hub. Check your connection and try again.';
+  if (reply.status === 429) return 'Too many tries. Wait ' + waitWords(reply.wait) + ', then try again.';
+  return text(reply.data.error) || (reply.status === 401 ? fallback : 'The hub could not sign you in (error ' + reply.status + '). Try again.');
+}
+
+let busy = false;
+let holdTimer;
+function setBusy(value) {
+  busy = value;
+  $('signin-go').disabled = value;
+  $('demo-go').disabled = value;
+}
+/** The hub said to wait: both buttons stay off until the time is up. */
+function hold(seconds) {
+  setBusy(true);
+  clearTimeout(holdTimer);
+  holdTimer = setTimeout(() => setBusy(false), Math.max(seconds, 1) * 1000);
+}
+
+async function signIn(body, errorNode, fallback, secretField) {
+  if (busy) return;
+  say(errorNode, '');
+  setBusy(true);
+  const reply = await call('/api/signin', body);
+  if (reply.status === 200) {
+    secretField.value = '';
+    location.replace(NEXT);
+    return;
+  }
+  secretField.value = '';
+  say(errorNode, trouble(reply, fallback));
+  if (reply.status === 429) hold(reply.wait); else setBusy(false);
+  secretField.focus();
+}
+
+on($('signin'), 'submit', (event) => {
+  event.preventDefault();
+  const name = $('name').value.trim().toLowerCase();
+  const password = $('password').value;
+  $('name').setAttribute('aria-invalid', 'false');
+  if (!NAME_OK.test(name)) {
+    $('name').setAttribute('aria-invalid', 'true');
+    say($('signin-error'), name ? 'That name does not look right. Names use lower-case letters, digits, dots, dashes and underscores.' : 'Type your name.');
+    $('name').focus();
+    return;
+  }
+  if (!password) {
+    say($('signin-error'), 'Type your password.');
+    $('password').focus();
+    return;
+  }
+  $('name').value = name;
+  signIn({ name, password }, $('signin-error'), 'That name and password do not match.', $('password'));
+});
+
+on($('demo'), 'submit', (event) => {
+  event.preventDefault();
+  const token = $('demo-token').value.trim();
+  if (!token) {
+    say($('demo-error'), 'Paste a demo token.');
+    $('demo-token').focus();
+    return;
+  }
+  signIn({ token }, $('demo-error'), 'That demo token is not known to this hub.', $('demo-token'));
+});
+
+$('demo').hidden = window.HUB_DEMO !== true;
+
+// Already signed in: go straight on. If this page sent the person on a moment ago and
+// they are back already, the hub's pages disagree, so stay here instead of going round.
+function wentOnJustNow() {
+  try {
+    const last = Number(sessionStorage.getItem('hub-went-on'));   // a time, nothing secret
+    return last > 0 && Date.now() - last < 5000;
+  } catch (error) { return false; }
+}
+(async () => {
+  const reply = await call('/api/me');
+  if (reply.status !== 200 || busy || wentOnJustNow()) return;
+  try { sessionStorage.setItem('hub-went-on', String(Date.now())); } catch (error) { /* private window */ }
+  location.replace(NEXT);
+})();
+
+$('name').focus();
+})();
+</script>

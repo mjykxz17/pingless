@@ -1,0 +1,446 @@
+<title>Join · Pingless</title>
+<script>
+// Before anything else on the page, the fonts included: take the invite code out of the
+// address bar. (A browser waits for a stylesheet above a script before it runs the script.)
+window.HUB_JOIN_CODE = location.hash.length > 1 ? location.hash.slice(1) : '';
+try { history.replaceState(null, '', location.pathname); } catch (error) { /* the code is still only in this tab */ }
+</script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* The page an invite link opens: make an account (or use the one you have) and
+   join the project. Same look as dashboard.html. */
+:root {
+  --bg: #f2f5f4; --surface: #ffffff; --ink: #17211f; --muted: #55635f;
+  --line: #d7deda; --field-line: #7b8a85; --chip: #e7ecea;
+  --accent: #0e6658; --accent-ink: #ffffff; --accent-soft: #e2f0ed;
+  --blocked: #a53b26; --blocked-bg: #fbece7;
+  --font-text: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-data: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111716; --surface: #19211f; --ink: #e5ecea; --muted: #9baba7;
+    --line: #2a3532; --field-line: #72827d; --chip: #222c29;
+    --accent: #56c6b0; --accent-ink: #05211c; --accent-soft: #17302b;
+    --blocked: #f0937c; --blocked-bg: #33201b;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111716; --surface: #19211f; --ink: #e5ecea; --muted: #9baba7;
+  --line: #2a3532; --field-line: #72827d; --chip: #222c29;
+  --accent: #56c6b0; --accent-ink: #05211c; --accent-soft: #17302b;
+  --blocked: #f0937c; --blocked-bg: #33201b;
+  color-scheme: dark;
+}
+
+body { margin: 0; background: var(--bg); }
+[hidden] { display: none !important; }
+.app { font-family: var(--font-text); color: var(--ink); background: var(--bg); font-size: 15px; line-height: 1.5; min-height: 100vh; box-sizing: border-box; overflow-wrap: anywhere; }
+.app *, .app *::before, .app *::after { box-sizing: border-box; }
+.app h1, .app h2, .app p, .app form { margin: 0; }
+.app :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.app h1:focus-visible { outline: none; }  /* the heading takes focus so a screen reader starts there; it needs no ring */
+
+.h1 { font-size: clamp(24px, 4.6vw, 28px); font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; text-wrap: balance; }
+.lede { font-size: 16px; color: var(--muted); max-width: 62ch; }
+.help { font-size: 13px; color: var(--muted); max-width: 70ch; }
+.error { color: var(--blocked); font-size: 14px; }
+/* Text that came from the hub: kept apart from the page's own reading direction. */
+.said { unicode-bidi: isolate; }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--field-line); background: var(--surface); color: var(--ink); font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn.wide { width: 100%; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.link { align-self: center; min-height: 44px; padding: 0 8px; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.label { font-size: 14px; font-weight: 500; }
+.input { min-height: 44px; padding: 0 12px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--surface); font: inherit; font-size: 16px; color: var(--ink); width: 100%; min-width: 0; }
+.input[aria-invalid="true"] { border-color: var(--blocked); }
+.with-btn { display: flex; gap: 8px; }
+.with-btn .input { flex: 1 1 0; }
+.with-btn .btn { flex: none; }
+
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 17px; }
+.mark { width: 14px; height: 14px; border: 3px solid var(--accent); border-radius: 50%; flex: none; }
+.center { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 32px 16px; }
+.intro { max-width: 560px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.signin { width: 100%; max-width: 420px; padding: 24px; display: flex; flex-direction: column; gap: 14px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .app *, .app *::before, .app *::after { animation: none !important; transition: none !important; }
+}
+</style>
+
+<div class="app">
+  <main class="center">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Pingless</div>
+    <div class="intro">
+      <h1 class="h1 said" id="title" tabindex="-1">Opening your invite</h1>
+      <p class="lede said" id="lede" role="status"></p>
+    </div>
+
+    <!-- The hub could not be reached, or said to wait: the link is still held, so try again. -->
+    <div class="card signin" id="trouble" hidden>
+      <p class="error" id="trouble-line" role="alert"></p>
+      <button class="btn wide" id="again" type="button">Try again</button>
+    </div>
+
+    <!-- A new account. -->
+    <form class="card signin" id="new" method="post" novalidate hidden>
+      <div class="field">
+        <label class="label" for="new-name">Name</label>
+        <input class="input" id="new-name" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="new-name-help new-name-error" required>
+        <p class="help" id="new-name-help">What your teammates will see. Lower-case letters, digits, dots, dashes or underscores, 2 to 32 characters.</p>
+        <p class="error" id="new-name-error" role="alert" hidden></p>
+      </div>
+      <div class="field">
+        <label class="label" for="new-password">Password</label>
+        <div class="with-btn">
+          <input class="input" id="new-password" name="new-password" type="password" autocomplete="new-password" aria-describedby="new-password-help new-password-error" required>
+          <button class="btn" id="new-show" type="button" aria-pressed="false" aria-controls="new-password">Show</button>
+        </div>
+        <p class="help" id="new-password-help">At least 12 characters.</p>
+        <p class="error" id="new-password-error" role="alert" hidden></p>
+      </div>
+      <p class="error" id="new-error" role="alert" hidden></p>
+      <button class="btn primary wide" id="new-go" type="submit">Join</button>
+      <button class="link" id="to-have" type="button" hidden>I already have an account</button>
+    </form>
+
+    <!-- An account that exists already: sign in here, then join. -->
+    <form class="card signin" id="have" method="post" novalidate hidden>
+      <div class="field">
+        <label class="label" for="have-name">Name</label>
+        <input class="input" id="have-name" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label class="label" for="have-password">Password</label>
+        <input class="input" id="have-password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <p class="error" id="have-error" role="alert" hidden></p>
+      <button class="btn primary wide" id="have-go" type="submit">Sign in and join</button>
+      <button class="link" id="to-new" type="button">I need a new account</button>
+    </form>
+
+    <!-- Signed in already: one button. -->
+    <div class="card signin" id="as" hidden>
+      <p class="error" id="as-error" role="alert" hidden></p>
+      <button class="btn primary wide" id="as-go" type="button">Join</button>
+      <button class="link" id="as-out" type="button">Not you? Sign out</button>
+    </div>
+
+    <!-- Signed in, but the link stopped working on the way. -->
+    <div class="card signin" id="stuck" hidden>
+      <button class="btn wide" id="to-dashboard" type="button">Go to the dashboard</button>
+    </div>
+  </main>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// Safety rules for this file (the same ones dashboard.html keeps).
+//   1. Text from the hub (who invited you, the project, error sentences) reaches the
+//      page only through text() and textContent. Nothing here parses a string as HTML.
+//   2. The invite code comes in the address after the #, which browsers never send to
+//      a server. It is read once, kept in one variable in this tab, and taken out of
+//      the address bar straight away. It is never stored.
+//   3. A password goes from its field into one same-origin request and nowhere else:
+//      not into storage, the address, or the console.
+//   4. The session is a cookie this page cannot read.
+
+// The small script at the top of the page already took the code out of the address bar and
+// out of this tab's back and forward list. The browser's own history list may still hold
+// the link as it was opened; the code in it is dead once used (it works once).
+let code = typeof window.HUB_JOIN_CODE === 'string' ? window.HUB_JOIN_CODE : '';
+try { delete window.HUB_JOIN_CODE; } catch (error) { window.HUB_JOIN_CODE = ''; }
+if (code.length > 512) code = '';
+
+const $ = (id) => document.getElementById(id);
+const NAME_OK = /^[a-z0-9][a-z0-9_.-]{1,31}$/;
+const NAME_HELP = 'Use 2 to 32 lower-case letters, digits, dots, dashes or underscores, starting with a letter or digit.';
+const REQUEST_TIMEOUT_MS = 30000;
+const BIDI = /[\u{61c}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]/gu;
+const CONTROL = /[\x00-\x1f\x7f-\x9f\u{2028}\u{2029}]/gu;
+const PANELS = ['trouble', 'new', 'have', 'as', 'stuck'];
+
+let invite = null;      // {kind, project, by} once the hub has looked at the code
+let me = '';            // my name, if this browser is signed in already
+let busy = false;
+
+/** One line of hub text, made fit to show. Anything that is not a string becomes ''. */
+function text(value, max = 300) {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(BIDI, '').replace(CONTROL, ' ');
+  return clean.length > max ? clean.slice(0, max - 1) + '…' : clean;
+}
+function say(node, words) { node.textContent = words; }
+function note(node, words) { node.textContent = words; node.hidden = !words; }
+function on(node, event, handler) { node.addEventListener(event, handler); return node; }
+function cap(name) { return name ? name.charAt(0).toUpperCase() + name.slice(1) : 'Someone'; }
+function pretty(project) { const s = project.replace(/[-_]+/g, ' ').trim(); return s ? s.charAt(0).toUpperCase() + s.slice(1) : project; }
+function plural(n, one, many) { return n === 1 ? one : many; }
+function waitWords(seconds) {
+  if (!seconds) return 'a moment';
+  return seconds < 90 ? seconds + ' ' + plural(seconds, 'second', 'seconds') : Math.ceil(seconds / 60) + ' minutes';
+}
+
+/** One same-origin call. Gives {status, data, wait}; status 0 means the hub was not reached. */
+async function call(path, body) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'same-origin',
+      signal: stop.signal,
+    });
+    let data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) data = {};
+    const header = Number(response.headers.get('Retry-After'));
+    const wait = Math.min(Math.max(Math.ceil(header > 0 ? header : Number(data.retry_after) || 0), 0), 3600);
+    return { status: response.status, data, wait };
+  } catch (error) {
+    return { status: 0, data: {}, wait: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** What to tell the person when a call did not work, for the cases every call shares. */
+function trouble(reply) {
+  if (reply.status === 0) return 'Cannot reach the hub. Check your connection and try again.';
+  if (reply.status === 429) return 'Too many tries. Wait ' + waitWords(reply.wait) + ', then try again.';
+  return text(reply.data.error) || 'The hub could not do that (error ' + reply.status + '). Try again.';
+}
+
+function setBusy(value) {
+  busy = value;
+  for (const id of ['new-go', 'have-go', 'as-go', 'as-out', 'again']) $(id).disabled = value;
+}
+let holdTimer;
+/** After a refusal: buttons come back at once, or when the wait the hub asked for is up. */
+function release(reply) {
+  clearTimeout(holdTimer);
+  if (reply.status === 429) holdTimer = setTimeout(() => setBusy(false), Math.max(reply.wait, 1) * 1000);
+  else setBusy(false);
+}
+
+function showPanel(id) {
+  for (const panel of PANELS) $(panel).hidden = panel !== id;
+}
+function clearPasswords() {
+  for (const id of ['new-password', 'have-password']) $(id).value = '';
+  hidePassword();
+}
+function toDashboard() {
+  code = '';
+  // The page opens on the project just joined. A project's name is no secret.
+  try { if (invite && invite.project) sessionStorage.setItem('hub-project', invite.project); } catch (error) { /* it opens on another one */ }
+  clearPasswords();
+  location.replace('/dashboard');
+}
+
+/** The link is no use: say so, and nothing else. */
+function showNotValid() {
+  code = ''; invite = null;
+  clearPasswords();
+  showPanel('');
+  say($('title'), 'This invite link does not work');
+  say($('lede'), 'It is not valid, was already used, or has run out. Ask the person who invited you for a new one.');
+  $('title').focus();
+}
+
+function showTrouble(words) {
+  showPanel('trouble');
+  say($('title'), 'Opening your invite');
+  say($('lede'), '');
+  say($('trouble-line'), words);
+}
+
+/** The right form for this invite and this browser. */
+function showInvite() {
+  for (const id of ['new-error', 'new-name-error', 'new-password-error', 'have-error', 'as-error']) note($(id), '');
+  const project = pretty(invite.project), by = cap(invite.by);
+  if (invite.kind === 'setup') {
+    say($('title'), 'Set up this hub');
+    say($('lede'), 'You are the first person. Choose a name and a password.');
+    say($('new-go'), 'Create my account');
+    $('to-have').hidden = true;
+    showPanel('new');
+    $('new-name').focus();
+    return;
+  }
+  if (me) {
+    say($('title'), 'Join ' + project + ' as ' + cap(me));
+    say($('lede'), by + ' invited you.');
+    showPanel('as');
+    $('as-go').focus();
+    return;
+  }
+  say($('title'), by + ' invited you to ' + project);
+  say($('lede'), 'Choose a name and a password to join.');
+  say($('new-go'), 'Join');
+  $('to-have').hidden = false;
+  showPanel('new');
+  $('new-name').focus();
+}
+
+/** Ask the hub what this code is for, and whether this browser is signed in. */
+async function open() {
+  if (!code) { showNotValid(); return; }
+  setBusy(true);
+  showPanel('');
+  say($('title'), 'Opening your invite');
+  say($('lede'), 'One moment.');
+  const [look, mine] = await Promise.all([call('/api/invites/look', { code }), call('/api/me')]);
+  setBusy(false);
+  if (look.status === 404) { showNotValid(); return; }
+  const kind = look.data.kind, project = text(look.data.project, 64), by = text(look.data.by, 64);
+  if (look.status !== 200 || (kind !== 'setup' && kind !== 'project') || (kind === 'project' && !project)) {
+    showTrouble(look.status === 200 ? 'The hub sent something this page could not read. Try again.' : trouble(look));
+    setBusy(true);
+    release(look);
+    return;
+  }
+  invite = { kind, project, by };
+  me = mine.status === 200 ? text(mine.data.name, 64) : '';
+  showInvite();
+}
+
+/** Join with the code alone, as the person this browser is signed in as. */
+async function joinAsMe(errorNode) {
+  const reply = await call('/api/join', { code });
+  if (reply.status === 200) { toDashboard(); return; }
+  if (reply.status === 404) {
+    // Signed in, but the link is spent: there is still a dashboard to go to.
+    code = '';
+    clearPasswords();
+    showPanel('stuck');
+    say($('title'), 'This invite link does not work any more');
+    say($('lede'), 'You are signed in, but the link was already used or has run out. Ask for a new one.');
+    $('title').focus();
+    setBusy(false);
+    return;
+  }
+  if (reply.status === 401) {
+    // The sign-in ended in the meantime: offer the forms again.
+    me = '';
+    setBusy(false);
+    showInvite();
+    return;
+  }
+  note(errorNode, trouble(reply));
+  release(reply);
+}
+
+function hidePassword() {
+  $('new-password').type = 'password';
+  say($('new-show'), 'Show');
+  $('new-show').setAttribute('aria-pressed', 'false');
+}
+
+on($('new-show'), 'click', () => {
+  if ($('new-password').type === 'password') {
+    $('new-password').type = 'text';
+    say($('new-show'), 'Hide');
+    $('new-show').setAttribute('aria-pressed', 'true');
+  } else {
+    hidePassword();
+  }
+});
+
+on($('new'), 'submit', async (event) => {
+  event.preventDefault();
+  if (busy || !invite) return;
+  hidePassword();
+  const nameField = $('new-name'), passwordField = $('new-password');
+  const name = nameField.value.trim().toLowerCase(), password = passwordField.value;
+  for (const id of ['new-error', 'new-name-error', 'new-password-error']) note($(id), '');
+  nameField.setAttribute('aria-invalid', 'false');
+  passwordField.setAttribute('aria-invalid', 'false');
+  const refuse = (field, errorNode, words) => {
+    field.setAttribute('aria-invalid', 'true');
+    note(errorNode, words);
+    field.focus();
+  };
+  if (!NAME_OK.test(name)) { refuse(nameField, $('new-name-error'), name ? NAME_HELP : 'Choose a name.'); return; }
+  if (password.length < 12) { refuse(passwordField, $('new-password-error'), 'Use at least 12 characters.'); return; }
+  if (password.length > 200) { refuse(passwordField, $('new-password-error'), 'Use 200 characters or fewer.'); return; }
+  nameField.value = name;
+  setBusy(true);
+  const reply = await call('/api/join', { code, name, password });
+  if (reply.status === 200) { toDashboard(); return; }
+  if (reply.status === 404) { showNotValid(); setBusy(false); return; }
+  const words = trouble(reply);
+  if (reply.data.field === 'name') refuse(nameField, $('new-name-error'), words);
+  else if (reply.data.field === 'password') refuse(passwordField, $('new-password-error'), words);
+  else note($('new-error'), words);
+  release(reply);
+});
+
+on($('have'), 'submit', async (event) => {
+  event.preventDefault();
+  if (busy || !invite) return;
+  const name = $('have-name').value.trim().toLowerCase(), password = $('have-password').value;
+  note($('have-error'), '');
+  if (!NAME_OK.test(name)) { note($('have-error'), name ? 'That name does not look right. ' + NAME_HELP : 'Type your name.'); $('have-name').focus(); return; }
+  if (!password) { note($('have-error'), 'Type your password.'); $('have-password').focus(); return; }
+  $('have-name').value = name;
+  setBusy(true);
+  const reply = await call('/api/signin', { name, password });
+  $('have-password').value = '';
+  if (reply.status !== 200) {
+    note($('have-error'), reply.status === 401 ? (text(reply.data.error) || 'That name and password do not match.') : trouble(reply));
+    release(reply);
+    $('have-password').focus();
+    return;
+  }
+  me = text(reply.data.name, 64) || name;
+  await joinAsMe($('have-error'));
+});
+
+on($('as-go'), 'click', async () => {
+  if (busy || !invite) return;
+  note($('as-error'), '');
+  setBusy(true);
+  await joinAsMe($('as-error'));
+});
+
+$('as-out').hidden = window.HUB_TAILSCALE === true;   // the device says who this is; there is no session to end
+on($('as-out'), 'click', async () => {
+  if (busy) return;
+  note($('as-error'), '');
+  setBusy(true);
+  const reply = await call('/api/signout', {});
+  if (reply.status !== 200 && reply.status !== 401) {
+    note($('as-error'), trouble(reply));
+    release(reply);
+    return;
+  }
+  me = '';
+  setBusy(false);
+  showInvite();
+});
+
+on($('to-have'), 'click', () => {
+  clearPasswords();
+  note($('have-error'), '');
+  say($('lede'), 'Sign in, and you join with the account you have.');
+  showPanel('have');
+  $('have-name').focus();
+});
+on($('to-new'), 'click', () => { clearPasswords(); showInvite(); });
+on($('again'), 'click', () => { if (!busy) open(); });
+on($('to-dashboard'), 'click', toDashboard);
+
+open();
+})();
+</script>

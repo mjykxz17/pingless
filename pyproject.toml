@@ -1,0 +1,16 @@
+[project]
+name = "pingless"
+description = "Know what your team is doing, without pinging anyone."
+readme = "README.md"
+license = "MIT"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=1.5",
+    "cryptography>=50",
+    "httpx>=0.29.0",
+    "mcp>=2.3.0",
+    "starlette>=0.50",
+    "uvicorn>=0.55.0",
+    "websockets>=17.4",
+]

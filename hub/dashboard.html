@@ -1,0 +1,631 @@
+<title>Pingless</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* One screen: a question box, the answer, and who is online. Everything else is in the menu. */
+:root {
+  --bg: #f2f5f4; --surface: #ffffff; --ink: #17211f; --muted: #55635f;
+  --line: #d7deda; --field-line: #7b8a85; --chip: #e7ecea;
+  --accent: #0e6658; --accent-ink: #ffffff; --accent-soft: #e2f0ed;
+  --blocked: #a53b26; --veil: rgb(23 33 31 / 0.45);
+  --font-text: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-data: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111716; --surface: #19211f; --ink: #e5ecea; --muted: #9baba7;
+    --line: #2a3532; --field-line: #72827d; --chip: #222c29;
+    --accent: #56c6b0; --accent-ink: #05211c; --accent-soft: #17302b;
+    --blocked: #f0937c; --veil: rgb(0 0 0 / 0.6);
+    color-scheme: dark;
+  }
+}
+body { margin: 0; background: var(--bg); }
+[hidden] { display: none !important; }
+.app { font-family: var(--font-text); color: var(--ink); font-size: 16px; line-height: 1.5; overflow-wrap: anywhere; }
+.app *, .app *::before, .app *::after { box-sizing: border-box; }
+.app :where(h1, h2, p, form, ul, pre) { margin: 0; padding: 0; }
+.app :where(ul) { list-style: none; }
+.app :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 760px; margin: 0 auto; padding: 16px 20px 0; }
+.main { max-width: 760px; margin: 0 auto; padding: 40px 20px 80px; display: flex; flex-direction: column; gap: 28px; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.tight { display: flex; flex-direction: column; gap: 4px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.ends { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.row > .input { flex: 1 1 220px; }
+
+.hero { font-size: clamp(26px, 5vw, 34px); font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; text-wrap: balance; }
+.h2 { font-size: 17px; font-weight: 600; }
+.muted { color: var(--muted); }
+.small { font-size: 14px; }
+.error { color: var(--blocked); font-size: 14px; }
+.words { white-space: pre-wrap; unicode-bidi: isolate; }
+.said { unicode-bidi: isolate; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--field-line); background: var(--surface); color: var(--ink); font: inherit; font-weight: 500; cursor: pointer; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.link { min-height: 32px; padding: 0 2px; border: 0; background: none; color: var(--accent); font: inherit; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.input { min-height: 44px; padding: 9px 12px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--surface); font: inherit; font-size: 16px; color: var(--ink); width: 100%; min-width: 0; }
+textarea.input { resize: vertical; line-height: 1.45; }
+.pick { width: auto; max-width: 60vw; font-weight: 600; border-color: transparent; background: transparent; padding-left: 4px; }
+.pick:hover { border-color: var(--line); }
+.ask { background: var(--surface); border: 1px solid var(--field-line); border-radius: 14px; padding: 6px; display: flex; align-items: flex-end; gap: 6px; }
+.ask:focus-within { border-color: var(--accent); }
+.ask textarea { flex: 1; border: 0; background: transparent; resize: none; outline: none; min-height: 52px; font-size: 17px; padding: 13px 12px; }
+.app .ask textarea:focus-visible { outline: none; }
+
+.person { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 12px; border-radius: 16px; border: 0; background: var(--chip); color: var(--ink); font: inherit; font-size: 14px; cursor: pointer; }
+.dot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--muted); flex: none; }
+.dot.on { background: var(--accent); border-color: var(--accent); }
+.dot.pulse { background: var(--accent); border-color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.25; } }
+
+.next { background: var(--accent-soft); border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
+.cmd { font-family: var(--font-data); font-size: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; white-space: pre-wrap; user-select: all; }
+
+.turn { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.answer { font-size: 17px; }
+.old { border-top: 1px solid var(--line); }
+.old > summary { padding: 12px 0; }
+.old > .stack { padding-bottom: 20px; }
+summary { cursor: pointer; }
+.source { padding: 12px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.code { font-family: var(--font-data); font-size: 13px; background: var(--chip); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; max-height: 14em; overflow: auto; }
+
+dialog { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 48px); overflow: auto; border: 1px solid var(--line); border-radius: 14px; padding: 0; background: var(--bg); color: var(--ink); }
+dialog::backdrop { background: var(--veil); }
+.sheet { padding: 20px; display: flex; flex-direction: column; gap: 20px; }
+.part { border-top: 1px solid var(--line); padding-top: 18px; display: flex; flex-direction: column; gap: 10px; }
+@media (max-width: 480px) { .main { padding-top: 28px; } .ask { flex-direction: column; align-items: stretch; } }
+@media (prefers-reduced-motion: reduce) { .app *, .app *::before { animation: none !important; } }
+</style>
+
+<div class="app">
+  <header class="top">
+    <label class="sr" for="project">Project</label>
+    <select class="input pick" id="project" hidden></select>
+    <span></span>
+    <button class="btn" id="menu" type="button" hidden>Settings</button>
+  </header>
+
+  <main class="main">
+    <p class="error" id="trouble" role="alert" hidden></p>
+
+    <section class="stack" id="first" hidden>
+      <h1 class="hero">Name your project</h1>
+      <p class="muted">Joining someone else's? Open the invite link they sent you instead.</p>
+      <div id="first-form"></div>
+    </section>
+
+    <div class="stack" id="ask" hidden>
+      <h1 class="hero">What do you want to know?</h1>
+      <div class="said muted" id="goal"></div>
+      <form class="ask" id="ask-form" novalidate>
+        <label class="sr" for="question">Your question</label>
+        <textarea class="input" id="question" rows="1" maxlength="500" placeholder="Is anyone already working on…"></textarea>
+        <button class="btn primary" id="ask-go" type="submit">Ask</button>
+      </form>
+      <p class="error" id="ask-error" role="alert" hidden></p>
+      <div class="row" id="people" role="group" aria-label="People on this project. Choose one to ask them."></div>
+    </div>
+
+    <section class="next" id="next" aria-label="Next step" hidden></section>
+    <p class="sr" id="live" role="status"></p>
+    <div id="latest"></div>
+    <section class="stack" id="past" hidden>
+      <h2 class="h2">Earlier questions</h2>
+      <div id="past-list"></div>
+    </section>
+  </main>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="sheet">
+      <div class="ends"><h2 class="hero" id="settings-title">Settings</h2><button class="btn" id="close" type="button">Close</button></div>
+      <div class="stack" id="parts"></div>
+    </div>
+  </dialog>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// Safety rules for this file.
+//   1. Everything from the hub is untrusted: file lines, names and answers come from other people's
+//      machines. It reaches the page only through text(), block() and text nodes, never as HTML.
+//   2. A key, a code or a token goes from its field into one request, or from one reply onto the
+//      screen, and nowhere else: not into storage, the address or the console.
+//   3. Who I am is the hub's business (Tailscale, or a cookie this page cannot read).
+
+const $ = (id) => document.getElementById(id);
+const HUB = typeof window.HUB_URL === 'string' ? window.HUB_URL : location.origin;
+const BY_TAILSCALE = window.HUB_TAILSCALE === true;
+const BIDI = /[\u{61c}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]/gu;   // characters that change reading direction
+const CONTROL = /[\x00-\x1f\x7f-\x9f\u{2028}\u{2029}]/gu;
+const CONTROL_BUT_LAYOUT = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const SAME_TALK_MS = 30 * 60 * 1000;   // a question this soon after the last one may be a follow-up to it
+const CODE_OK = /^[A-Za-z0-9-]{4,40}$/;
+
+const now = {
+  me: '', projects: [], project: '', info: null, people: [], turns: [],
+  sending: false, epoch: 0,
+};
+
+function clip(s, max) { return s.length > max ? s.slice(0, max - 1) + '…' : s; }
+/** One line of text from the hub, made fit to show. Anything that is not text becomes ''. */
+function text(value, max = 300) { return typeof value === 'string' ? clip(value.replace(BIDI, '').replace(CONTROL, ' '), max) : ''; }
+function block(value, max = 2000) { return typeof value === 'string' ? clip(value.replace(BIDI, '').replace(CONTROL_BUT_LAYOUT, ''), max) : ''; }
+function list(value) { return Array.isArray(value) ? value.slice(0, 500).filter((v) => v !== null && typeof v === 'object') : []; }
+function cap(name) { return name ? name.charAt(0).toUpperCase() + name.slice(1) : 'Someone'; }
+function many(n, one) { return n + ' ' + one + (n === 1 ? '' : 's'); }
+function when(value) {
+  const date = typeof value === 'string' ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime())
+    ? date.toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+}
+
+const TAGS = new Set(['div', 'span', 'p', 'h2', 'ul', 'li', 'button', 'label', 'input', 'textarea', 'select', 'option', 'pre', 'details', 'summary', 'form', 'article']);
+const ATTRS = new Set(['class', 'id', 'for', 'type', 'role', 'rows', 'value', 'maxlength', 'placeholder', 'autocomplete', 'spellcheck', 'autocapitalize', 'step', 'min', 'tabindex']);
+/** The only way this page makes an element. Text children become text nodes. */
+function el(tag, attrs, ...kids) {
+  if (!TAGS.has(tag)) throw new Error('tag not allowed: ' + tag);
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs || {})) {
+    if (!ATTRS.has(name) && !/^aria-[a-z]+$/.test(name)) throw new Error('attribute not allowed: ' + name);
+    node.setAttribute(name, String(value));
+  }
+  for (const kid of kids.flat(3)) if (kid) node.append(kid instanceof Node ? kid : String(kid));
+  return node;
+}
+function put(node, ...kids) { node.replaceChildren(...kids.flat(3).filter(Boolean)); }
+function note(node, words) { node.textContent = words; node.hidden = !words; }
+function button(label, work, cls = 'btn') {
+  const node = el('button', { class: cls, type: 'button' }, label);
+  node.addEventListener('click', work);
+  return node;
+}
+let serial = 0;
+/** A labelled field with one button. `work` gets the value; what it throws is shown below. */
+function oneField({ label, go, attrs, value = '', tag = 'input', quiet = false }, work) {
+  serial += 1;
+  const id = 'field-' + serial;
+  const field = el(tag, { class: 'input', id, autocomplete: 'off', ...attrs });
+  field.value = value;
+  const send = el('button', { class: 'btn primary', type: 'submit' }, go), error = el('p', { class: 'error', role: 'alert' });
+  error.hidden = true;
+  const form = el('form', { class: 'stack' }, el('label', { class: quiet ? 'sr' : 'small muted', for: id }, label), el('div', { class: 'row' }, field, send), error);
+  form.noValidate = true;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (send.disabled) return;
+    send.disabled = true;
+    note(error, '');
+    try { await work(field.value, field); } catch (problem) { note(error, problem.message); }
+    send.disabled = false;
+  });
+  return form;
+}
+function copyable(words) {
+  const box = el('pre', { class: 'cmd', tabindex: '0' }, words);
+  const copy = button('Copy', async () => {
+    try { await navigator.clipboard.writeText(words); copy.textContent = 'Copied'; } catch (error) {
+      getSelection().selectAllChildren(box);
+      copy.textContent = 'Selected. Press Command-C';
+    }
+    setTimeout(() => { copy.textContent = 'Copy'; }, 2500);
+  }, 'btn primary');
+  return [box, el('div', { class: 'row' }, copy)];
+}
+
+// ------------------------------------------------------------ the hub
+
+async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+  let response, data = {};
+  try {
+    response = await fetch(path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'same-origin',
+      signal: AbortSignal.timeout(40000),
+    });
+  } catch (error) {
+    throw new Error('Cannot reach the hub. ' + (BY_TAILSCALE ? 'Check that Tailscale is on.' : 'Check your connection.'));
+  }
+  try { data = await response.json(); } catch (error) { /* said below */ }
+  if (response.ok) return data;
+  if (response.status === 401) location.replace('/signin');
+  const said = data && text(data.error);
+  throw new Error(said ? said.charAt(0).toUpperCase() + said.slice(1) : 'The hub could not do that. Try again in a moment.');
+}
+const about = (path) => path + '?project=' + encodeURIComponent(now.project);
+const mine = () => now.projects.find((p) => p.id === now.project);
+const leads = () => !!mine() && mine().role === 'manager';
+const myAgent = () => now.people.find((p) => p.member === now.me && p.online === true);
+
+function kept(key) { try { return sessionStorage.getItem(key); } catch (error) { return null; } }
+function keep(key, value) { try { sessionStorage.setItem(key, value); } catch (error) { /* only this page remembers, then */ } }
+
+async function loadMe() {
+  const raw = await api('/api/me');
+  now.me = text(raw.name, 64);
+  now.projects = list(raw.projects).filter((p) => typeof p.id === 'string');
+  if (!mine()) {
+    const last = kept('hub-project');
+    now.project = (now.projects.find((p) => p.id === last) || now.projects[0] || { id: '' }).id;
+  }
+}
+/** Everything about the open project. A reply that comes after I moved to another one is dropped. */
+async function loadProject() {
+  const epoch = now.epoch;
+  if (!now.project) return;
+  const [info, people, turns] = await Promise.all([api(about('/api/main')), api(about('/api/agents')), api(about('/api/main/turns'))]);
+  if (epoch !== now.epoch) return;
+  now.info = info; now.people = list(people); now.turns = list(turns.turns);
+}
+async function refresh() {
+  try {
+    await loadMe();
+    await loadProject();
+    note($('trouble'), '');
+  } catch (error) { note($('trouble'), error.message); }
+  draw();
+}
+async function open(project) {
+  now.epoch += 1;
+  Object.assign(now, { project, info: null, people: [], turns: [] });
+  keep('hub-project', project);
+  await refresh();
+}
+
+// ------------------------------------------------------------ the screen
+
+const drawn = new Map();
+/** Build this part again only if what it shows changed, so an open list or a half-typed word stays. */
+function changed(part, ...facts) {
+  const json = JSON.stringify(facts);
+  if (drawn.get(part) === json) return false;
+  drawn.set(part, json);
+  return true;
+}
+
+function draw() {
+  const has = !!now.project;
+  if (!now.me) return;
+  $('first').hidden = has; $('ask').hidden = !has; $('project').hidden = !has; $('menu').hidden = !has;
+  if (changed('projects', now.projects.map((p) => p.id), now.project)) {
+    put($('project'), now.projects.map((p) => el('option', { value: p.id }, text(p.id, 64))));
+    $('project').value = now.project;
+  }
+  drawGoal(); drawPeople(); drawNext(); drawTurns();
+  $('ask-go').disabled = now.sending || working();
+}
+
+function goalForm(done) {
+  return oneField({ label: 'What is this project trying to do?', go: 'Save', value: block(now.info.goal, 600), tag: 'textarea', attrs: { rows: '2', maxlength: '600', placeholder: 'One sentence is enough' } },
+    async (goal) => {
+      await api('/api/main/brief', { project: now.project, goal: goal.trim(), not_doing: block(now.info.not_doing, 600) }, 'PUT');
+      done();
+      await refresh();
+    });
+}
+function drawGoal() {
+  const goal = now.info ? block(now.info.goal, 600).trim() : '';
+  if (!changed('goal', now.project, goal, leads(), !!now.info)) return;
+  const edit = button(goal ? 'Edit' : 'Add a goal, so answers fit the project', () => {
+    put($('goal'), goalForm(() => drawn.delete('goal')));
+    $('goal').querySelector('textarea').focus();
+  }, 'link');
+  put($('goal'), el('p', {}, goal ? el('span', { class: 'words' }, goal) : '', ' ', now.info && leads() ? edit : ''));
+}
+
+function drawPeople() {
+  if (!changed('people', now.project, now.me, now.people.map((p) => [p.member, p.online]))) return;
+  put($('people'), now.people.map((p) => {
+    const name = text(p.member, 64), me = name === now.me;
+    const chip = button('', () => {
+      $('question').value = me ? 'What have I been working on lately?' : 'What is ' + cap(name) + ' working on lately?';
+      $('question').focus();
+    }, 'person');
+    chip.append(el('span', { class: p.online ? 'dot on' : 'dot', 'aria-hidden': 'true' }), el('span', { class: 'said' }, me ? 'You' : cap(name)),
+      el('span', { class: 'sr' }, p.online ? ', agent online' : ', agent offline'));
+    return chip;
+  }));
+}
+
+// The one thing worth doing next, if there is one. Never more than one at a time.
+function nextStep() {
+  if (!now.info) return '';
+  const set = now.info.settings;
+  if (leads() && now.info.on !== true && set && set.can_keep_key === true) return 'key';
+  if (!myAgent()) return 'agent';
+  if (leads() && now.people.length === 1) return 'invite';
+  return '';
+}
+/** Steps I said "not now" to, in this browser. They stay in Settings. */
+function skipped() {
+  try { const kept = JSON.parse(localStorage.getItem('hub-skipped')); return Array.isArray(kept) ? kept : []; } catch (error) { return []; }
+}
+function drawNext() {
+  const step = nextStep(), hide = !step || skipped().includes(now.project + ' ' + step);
+  $('next').hidden = hide;
+  if (hide) { drawn.delete('next'); return; }
+  if (!changed('next', now.project, step)) return;
+  const skip = button('Not now', () => {
+    try { localStorage.setItem('hub-skipped', JSON.stringify([...skipped(), now.project + ' ' + step].slice(-100))); } catch (error) { /* asked again, then */ }
+    $('next').hidden = true;
+  }, 'link');
+  const parts = { key: keyPart, agent: agentPart, invite: invitePart }[step]();
+  put($('next'), parts, el('div', { class: 'row' }, skip));
+}
+
+function keyPart() {
+  return [
+    el('h2', { class: 'h2' }, 'Add your Anthropic key'),
+    el('p', { class: 'small muted' }, 'It writes the answers, for every project you lead. Use a key made only for this, with a spending limit. The hub keeps it encrypted.'),
+    oneField({ label: 'Anthropic key', go: 'Save', quiet: true, attrs: { type: 'password', placeholder: 'sk-ant-…', spellcheck: 'false' } }, async (key, field) => {
+      if (!key.trim()) throw new Error('Paste the key first.');
+      await api('/api/main/key', { project: now.project, key: key.trim() }, 'PUT');
+      field.value = '';
+      await refresh();
+      drawSettings();
+    }),
+  ];
+}
+function agentPart() {
+  const box = el('div', { class: 'stack' }), lead = now.info ? cap(text(now.info.lead, 64)) : '';
+  const project = now.project, error = el('p', { class: 'error', role: 'alert' });
+  const make = button('Connect my folder', async () => {
+    make.disabled = true;
+    error.textContent = '';
+    try {
+      const code = (await api('/api/connect-code', { project })).code;
+      if (typeof code !== 'string' || !CODE_OK.test(code)) throw new Error('The hub sent a code this page cannot use.');
+      put(box, el('p', {}, 'Open the Terminal app on your Mac, paste this and press Return:'), copyable('curl -fsSL ' + HUB + '/install | sh -s ' + code),
+        el('p', { class: 'small muted' }, 'It works once, for 15 minutes. If a window opens, choose the project folder. This page notices when you are connected.'));
+    } catch (problem) { error.textContent = problem.message; make.disabled = false; }
+  }, 'btn primary');
+  put(box, el('div', { class: 'row' }, make), error);
+  return [
+    el('h2', { class: 'h2' }, 'Connect your project folder'),
+    el('p', { class: 'small muted' }, 'So others can see what you are doing without asking you. It only reads that one folder, and skips passwords and keys. '
+      + 'Lines that match a question go to this hub, and to Anthropic' + (lead ? ' on ' + lead + '’s key' : '') + ' to write the answer.'),
+    box,
+  ];
+}
+function invitePart() {
+  const box = el('div', { class: 'stack' }), project = now.project, error = el('p', { class: 'error', role: 'alert' });
+  const make = button('Make an invite link', async () => {
+    make.disabled = true;
+    error.textContent = '';
+    try {
+      const link = text((await api('/api/invites', { project })).link, 500);
+      put(box, copyable(link), el('p', { class: 'small muted' }, 'It works for one person. ' + (BY_TAILSCALE ? 'They need Tailscale, with this hub shared with them.' : '')));
+    } catch (problem) { error.textContent = problem.message; make.disabled = false; }
+  }, 'btn primary');
+  put(box, el('div', { class: 'row' }, make), error);
+  return [el('h2', { class: 'h2' }, 'Invite a teammate'), box];
+}
+
+// ------------------------------------------------------------ questions
+
+const working = () => now.turns.some((t) => t.state !== 'done');
+
+function sourceNode(s) {
+  const from = cap(text(s.from, 64)), day = text(s.modified || s.date, 10);
+  const what = { file: text(s.path, 300) + (Number.isInteger(s.line) ? ':' + s.line : ''), commit: 'commit ' + text(s.sha, 10), goal: 'the project’s goal', not_doing: 'what the project is not doing', decision: 'a decision' }[s.kind] || 'something';
+  const more = [s.dead_end === true ? 'dead end' : '', s.late === true ? 'came in later' : '', s.saved === true ? 'saved answer from ' + when(s.as_of) : ''].filter(Boolean).join(', ');
+  const body = s.kind === 'file' ? el('pre', { class: 'code said', tabindex: '0' }, block(s.excerpt)) : el('p', { class: 'words' }, block(s.kind === 'commit' ? s.subject : s.text, 600));
+  return el('li', { class: 'source' }, el('p', { class: 'said' }, from + ' · ' + what, el('span', { class: 'muted' }, (day ? ' · ' + day : '') + (more ? ' · ' + more : ''))), body);
+}
+function sourcesNode(turn) {
+  const found = list(turn.sources).sort((a, b) => (b.cited === true) - (a.cited === true));
+  if (!found.length) return '';
+  const node = el('details', {}, el('summary', { class: 'small' }, many(found.length, 'source')), el('ul', {}, found.map(sourceNode)));
+  node.open = turn.answer && turn.answer.kind === 'findings';   // nothing was written, so these are the answer
+  return node;
+}
+function progress(turn) {
+  const asked = list(turn.people).filter((p) => p.outcome === 'asking').map((p) => p.name === now.me ? 'your agent' : cap(text(p.name, 64)));
+  if (turn.state === 'writing') return 'Writing the answer…';
+  return asked.length ? 'Asking ' + asked.join(', ') + '…' : 'Finding out who might know…';
+}
+function answerNodes(turn) {
+  if (turn.state !== 'done') return [el('p', { class: 'row muted' }, el('span', { class: 'dot pulse', 'aria-hidden': 'true' }), progress(turn))];
+  const answer = turn.answer || {}, words = block(answer.text, 1200).trim();
+  // "I asked Ben and found nothing" already says it all, unless someone could not be reached.
+  const told = answer.kind === 'nothing' && words && list(turn.people).length > 0 && list(turn.people).every((p) => p.outcome === 'nothing');
+  return [
+    el('p', { class: 'answer words' }, words || (answer.kind === 'findings' ? 'Here is what came back.' : 'There is no answer to this one.')),
+    turn.note ? el('p', { class: 'small muted said' }, text(turn.note, 600)) : '',
+    turn.coverage && !told ? el('p', { class: 'small muted said' }, text(turn.coverage, 2000)) : '',
+    sourcesNode(turn),
+  ];
+}
+function drawTurns() {
+  const turns = now.turns.slice().reverse(), [latest, ...past] = turns;
+  if (changed('latest', now.project, latest || null)) {
+    put($('latest'), latest && el('article', { class: 'turn' }, el('p', { class: 'muted said' }, text(latest.question, 500)), answerNodes(latest)));
+    if (latest) $('live').textContent = latest.state === 'done' ? 'Answer: ' + block(latest.answer && latest.answer.text, 1200) : progress(latest);
+  }
+  $('past').hidden = !past.length;
+  if (changed('past', now.project, past)) {
+    put($('past-list'), past.map((t) => el('details', { class: 'old' }, el('summary', { class: 'said' }, text(t.question, 500)), el('div', { class: 'stack' }, answerNodes(t)))));
+  }
+}
+
+let watching = 0;
+function watch() {
+  clearTimeout(watching);
+  const turn = now.turns.find((t) => t.state !== 'done'), epoch = now.epoch;
+  if (!turn) return;
+  watching = setTimeout(async () => {
+    try {
+      const fresh = await api('/api/main/turns/' + encodeURIComponent(turn.id));
+      if (epoch !== now.epoch) return;
+      now.turns = now.turns.map((t) => t.id === fresh.id ? fresh : t);
+      note($('ask-error'), '');
+    } catch (error) { note($('ask-error'), error.message); }
+    draw();
+    watch();
+  }, 1200);
+}
+$('ask-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const question = $('question').value.trim(), epoch = now.epoch;
+  if (!question || now.sending || working()) return;
+  const last = now.turns[now.turns.length - 1];
+  const thread = last && Date.now() - new Date(last.asked).getTime() < SAME_TALK_MS ? last.thread : undefined;
+  now.sending = true;
+  note($('ask-error'), '');
+  draw();
+  try {
+    const turn = await api('/api/main/ask', { project: now.project, question, thread });
+    if (epoch === now.epoch) { now.turns.push(turn); $('question').value = ''; grow(); }
+  } catch (error) { note($('ask-error'), error.message); }
+  now.sending = false;
+  draw();
+  watch();
+});
+function grow() { const q = $('question'); q.rows = Math.min(6, Math.max(1, Math.ceil(q.value.length / 60), q.value.split('\n').length)); }
+$('question').addEventListener('input', grow);
+$('question').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); $('ask-form').requestSubmit(); }
+});
+
+// ------------------------------------------------------------ settings
+
+function part(title, ...kids) { return el('div', { class: 'part' }, title ? el('h2', { class: 'h2' }, title) : '', kids); }
+/** A button that asks once more before it does something that cannot be undone. */
+function sure(label, again, work) {
+  let armed = false;
+  const node = button(label, async () => {
+    if (!armed) { armed = true; node.textContent = again; setTimeout(() => { armed = false; node.textContent = label; }, 4000); return; }
+    node.disabled = true;
+    try { await work(); } catch (error) { node.textContent = error.message; }
+  }, 'link');
+  return node;
+}
+/** Something fetched only when it is opened. */
+function drawer(title, fill) {
+  const box = el('div', { class: 'stack' }), node = el('details', {}, el('summary', {}, title), box);
+  node.addEventListener('toggle', async () => {
+    if (!node.open || box.childNodes.length) return;
+    try { put(box, await fill()); } catch (error) { put(box, el('p', { class: 'error' }, error.message)); }
+  });
+  return node;
+}
+
+function projectForm() {
+  return oneField({ label: 'Short name, such as acme-pilot', go: 'Create', attrs: { type: 'text', maxlength: '32', placeholder: 'acme-pilot', autocapitalize: 'none', spellcheck: 'false' } }, async (raw) => {
+    const id = raw.trim().toLowerCase().replace(/\s+/g, '-');
+    const made = await api('/api/projects', { id });
+    if ($('settings').open) $('settings').close();
+    await open(text(made.id, 64));
+  });
+}
+function folderPart() {
+  const agent = myAgent();
+  if (!agent) return part('', agentPart());
+  return part('Your folder',
+    el('p', {}, el('span', { class: 'said' }, text(agent.folder, 64)), el('span', { class: 'muted' }, ' · online, ' + many(Number(agent.files) || 0, 'file'))),
+    drawer('What people asked your agent', async () => {
+      const asked = list(await api('/api/history')).filter((e) => e.owner === now.me && e.asker !== now.me && e.project === now.project).slice(-30).reverse();
+      return asked.length ? el('ul', {}, asked.map((e) => el('li', { class: 'source' }, el('p', { class: 'muted' }, cap(text(e.asker, 64)) + ' · ' + when(e.time)), el('p', { class: 'said' }, text(e.question, 500)))))
+        : el('p', { class: 'muted small' }, 'Nothing yet.');
+    }),
+    drawer('Use another folder, or stop', async () => [
+      el('p', { class: 'small muted' }, 'To stop, paste this in Terminal. Your files are not touched.'), copyable('~/.local/bin/pingless remove ' + now.project), agentPart(),
+    ]));
+}
+function peoplePart() {
+  const others = now.people.filter((p) => p.member !== now.me);
+  return part('', invitePart(), others.length ? el('ul', {}, others.map((p) => el('li', { class: 'row' }, el('span', { class: 'said' }, cap(text(p.member, 64))),
+    sure('Remove', 'Remove for good?', async () => {
+      await api('/api/projects/' + encodeURIComponent(now.project) + '/members/' + encodeURIComponent(p.member), undefined, 'DELETE');
+      await refresh(); drawSettings();
+    })))) : '');
+}
+function keySettings() {
+  const set = now.info.settings || {}, key = set.key || {};
+  if (key.set !== true) return set.can_keep_key === true ? part('', keyPart()) : '';
+  return part('Anthropic key', el('p', {}, 'Ends in ' + text(key.last4, 8), el('span', { class: 'muted' }, ' · for every project you lead')),
+    drawer('Replace or remove', async () => [keyPart().slice(2),
+      el('div', { class: 'row' }, sure('Remove the key', 'Remove it from all your projects?', async () => {
+        await api('/api/main/key/' + encodeURIComponent(now.project), undefined, 'DELETE');
+        await refresh(); drawSettings();
+      }))]));
+}
+function advanced() {
+  const box = el('details', { class: 'part' }, el('summary', {}, 'Advanced')), kids = el('div', { class: 'stack' }), project = now.project;
+  if (leads()) {
+    const set = now.info.settings || {}, models = list(set.models);
+    const model = el('select', { class: 'input', id: 'model' }, models.map((m) => el('option', { value: text(m.id, 64) }, text(m.label, 60) + ' (' + text(m.price, 120) + ')')));
+    model.value = set.model;
+    const modelNote = el('p', { class: 'small muted', role: 'status' });
+    const save = async (cap_usd) => { await api('/api/main/settings', { project, model: model.value, cap_usd }, 'PUT'); await refresh(); };
+    model.addEventListener('change', async () => { try { await save(now.info.settings.cap_usd); modelNote.textContent = 'Saved.'; } catch (error) { modelNote.textContent = error.message; } });
+    kids.append(
+      part('', oneField({ label: 'Most to spend a day on this project, in dollars. Today so far: $' + (Number(set.spent_usd) || 0).toFixed(2), go: 'Save', value: String(set.cap_usd), attrs: { type: 'number', step: '0.1', min: '0.1' } },
+        (cap_usd) => save(Number(cap_usd))),
+      el('label', { class: 'small muted', for: 'model' }, 'Model that writes the answers'), model, modelNote),
+      part('', oneField({ label: 'What this project is not doing', go: 'Save', value: block(now.info.not_doing, 600), tag: 'textarea', attrs: { rows: '2', maxlength: '600' } },
+        async (not_doing) => { await api('/api/main/brief', { project, goal: block(now.info.goal, 600), not_doing: not_doing.trim() }, 'PUT'); await refresh(); })),
+      part('', oneField({ label: 'Add a decision everyone should follow', go: 'Add', attrs: { type: 'text', maxlength: '300' } },
+        async (words) => { await api('/api/main/decisions', { project, text: words.trim() }); await refresh(); drawSettings(true); }),
+      el('ul', {}, list(now.info.decisions).map((d) => el('li', { class: 'source' }, el('p', { class: 'said' }, text(d.text)), el('div', { class: 'row' },
+        sure('Remove', 'Remove for good?', async () => {
+          await api('/api/main/decisions/' + encodeURIComponent(project) + '/' + encodeURIComponent(d.id), undefined, 'DELETE');
+          await refresh(); drawSettings(true);
+        })))))));
+  }
+  const made = el('div', { class: 'stack' });
+  kids.append(part('', oneField({ label: 'Ask from your coding agent (MCP). Name this connection', go: 'Connect', value: 'claude-code', attrs: { type: 'text', maxlength: '60' } }, async (label) => {
+    const token = text((await api('/api/tokens', { label: label.trim() })).token, 300);
+    put(made, el('p', { class: 'small muted' }, 'For Claude Code, paste this in Terminal. It holds a private token, shown only once.'),
+      copyable('claude mcp add --transport http hub ' + HUB + "/mcp --header 'Authorization: Bearer " + token + "'"));
+  }), made, drawer('Connections you made', async () => {
+    const tokens = list(await api('/api/tokens'));
+    return tokens.length ? el('ul', {}, tokens.map((t) => el('li', { class: 'row' }, el('span', { class: 'said' }, text(t.label, 100)),
+      sure('Remove', 'Remove for good?', async () => { await api('/api/tokens/' + encodeURIComponent(t.id), undefined, 'DELETE'); drawSettings(true); }))))
+      : el('p', { class: 'muted small' }, 'None.');
+  })));
+  if (!BY_TAILSCALE) {
+    const old = el('input', { class: 'input', type: 'password', id: 'old-password', autocomplete: 'current-password' });
+    kids.append(part('', el('label', { class: 'small muted', for: 'old-password' }, 'Current password'), old,
+      oneField({ label: 'New password, at least 12 characters', go: 'Change', attrs: { type: 'password', autocomplete: 'new-password' } }, async (fresh, field) => {
+        await api('/api/password', { old: old.value, new: fresh });
+        old.value = ''; field.value = '';
+      })));
+  }
+  box.append(kids);
+  return box;
+}
+function drawSettings(keepOpen = false) {
+  if (!$('settings').open || !now.info) return;
+  const more = advanced();
+  more.open = keepOpen;
+  put($('parts'),
+    leads() ? peoplePart() : '', folderPart(), leads() ? keySettings() : '', part('New project', projectForm()), more,
+    BY_TAILSCALE ? '' : part('', el('div', { class: 'row' }, button('Sign out ' + now.me, async () => {
+      try { await api('/api/signout', {}); } catch (error) { /* signed out either way as far as this page goes */ }
+      location.replace('/signin');
+    }))));
+}
+
+$('menu').addEventListener('click', () => { $('settings').showModal(); drawSettings(); });
+$('close').addEventListener('click', () => $('settings').close());
+$('settings').addEventListener('close', () => { put($('parts')); $('menu').focus(); });   // a code or token shown there is gone
+$('project').addEventListener('change', () => open($('project').value));
+
+// ------------------------------------------------------------ begin
+
+put($('first-form'), projectForm());
+refresh().then(watch);
+setInterval(() => { if (!document.hidden && !now.sending && !working()) refresh(); }, 6000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().then(watch); });
+})();
+</script>

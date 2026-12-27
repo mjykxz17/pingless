@@ -1,0 +1,4 @@
+{
+  "acme-pilot": {"manager": "alex", "members": ["ben", "chloe"]},
+  "billing":    {"manager": "chloe", "members": ["alex"]}
+}

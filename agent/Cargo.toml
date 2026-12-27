@@ -1,0 +1,26 @@
+[package]
+name = "pingless"
+version = "0.1.0"
+edition = "2021"
+description = "Information agent: reads one project folder, read-only, and answers questions that arrive through the hub."
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+ureq = { version = "2", features = ["json"] }
+
+# Opening files without following links (search.rs) needs openat and O_NOFOLLOW.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"

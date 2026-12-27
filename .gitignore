@@ -1,0 +1,15 @@
+# built or downloaded
+.venv/
+target/
+hub/dist/
+__pycache__/
+.ruff_cache/
+.DS_Store
+
+# a hub's own state: accounts, sessions, saved answers, encrypted keys
+hub/hub_state/
+*.key
+*.pem
+
+# notes about one person's own set-up
+*.local.*
