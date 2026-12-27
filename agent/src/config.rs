@@ -46,6 +46,11 @@ pub fn file_for(dir: &Path, project: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{project}.json")))
 }
 
+/// Its time says when news was last looked for (auto.rs). It holds nothing.
+pub fn news_stamp(dir: &Path, project: &str) -> PathBuf {
+    file_for(dir, project).map_or_else(|_| dir.join("news"), |settings| settings.with_extension("news"))
+}
+
 /// Write a file only its owner can read.
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
     let mut options = fs::OpenOptions::new();
@@ -72,6 +77,26 @@ pub fn save(dir: &Path, config: &Config) -> Result<PathBuf> {
     let path = file_for(dir, &config.project)?;
     write_private(&path, &(serde_json::to_string_pretty(config)? + "\n"))?;
     Ok(path)
+}
+
+/// Prove that a file can be kept here. For before a code is used: it works only once.
+pub fn ready(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let probe = dir.join(format!("{}.new", std::process::id()));
+    write_private(&probe, "")?;
+    fs::remove_file(&probe).with_context(|| format!("cannot write {}", dir.display()))
+}
+
+/// Every project set up here whose settings can be read.
+pub fn all(dir: &Path) -> Vec<Config> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let files = entries.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "json"));
+    files.filter_map(|path| serde_json::from_str(&fs::read_to_string(path).ok()?).ok()).collect()
+}
+
+/// Is any project set up here?
+pub fn any(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "json")))
 }
 
 pub fn load(dir: &Path, project: Option<&str>) -> Result<Config> {
@@ -129,6 +154,19 @@ mod tests {
         assert_eq!(load(dir.path(), Some("other")).unwrap().project, "other");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_is_found_out_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("settings");
+        ready(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "nothing is left behind");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(ready(&dir).unwrap_err().to_string().starts_with("cannot write "));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn the_model_is_an_optional_setting() {
         let dir = tempfile::tempdir().unwrap();
@@ -136,7 +174,8 @@ mod tests {
         // without one writes the same fields as before.
         let path = save(dir.path(), &sample("acme-pilot")).unwrap();
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        let fields: Vec<&String> = saved.as_object().unwrap().keys().collect();
+        let mut fields: Vec<&String> = saved.as_object().unwrap().keys().collect();
+        fields.sort();
         assert_eq!(fields, ["folder", "hub", "member", "project", "skip", "token"]);
         assert_eq!(load(dir.path(), None).unwrap().model, None);
 

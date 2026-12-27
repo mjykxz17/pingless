@@ -92,8 +92,8 @@ pub fn check() -> Result<()> {
     bail!("--stay works on a Mac only for now. Leave it out, and keep `pingless run` going another way")
 }
 
-/// Run the agent for this project from now on. True once it is online.
-pub fn start(dir: &Path, project: &str) -> Result<bool> {
+/// Run the agent for this project from now on. True once it is online, false if that takes longer than `patience`.
+pub fn start(dir: &Path, project: &str, patience: Duration) -> Result<bool> {
     let (file, log) = (job_file(&home()?, project), log_file(dir, project)?);
     let program = std::env::current_exe()?.canonicalize()?;
     stop(project)?;
@@ -102,11 +102,11 @@ pub fn start(dir: &Path, project: &str) -> Result<bool> {
     config::write_private(&file, &job(&program, dir, project, &log)?)?;
     let path = file.to_str().context("a path here is not plain text")?;
     if !launchctl(&["bootstrap", &domain(), path])? {
-        bail!("macOS would not start the agent. Try again, or run `pingless run --project {project}` yourself");
+        bail!("macOS would not start the agent");
     }
     let since = Instant::now();
     let mut told = false;
-    while since.elapsed() < Duration::from_secs(90) {
+    while since.elapsed() < patience {
         if fs::read_to_string(&log).unwrap_or_default().contains(ONLINE) {
             return Ok(true);
         }
@@ -127,6 +127,7 @@ pub fn remove(dir: &Path, project: &str) -> Result<()> {
         let _ = fs::remove_file(job_file(&home()?, project));
     }
     let _ = fs::remove_file(log_file(dir, project)?);
+    let _ = fs::remove_file(config::news_stamp(dir, project));
     fs::remove_file(&settings).with_context(|| format!("cannot delete {}", settings.display()))
 }
 

@@ -113,6 +113,12 @@ def kept(folder, what: str):
     return json.loads((Path(folder) / f'{what}.json').read_text())
 
 
+def code_for(store: Accounts, by: str, project: str) -> str | None:
+    """Just the code of a new invite, for the checks that are about codes."""
+    made = store.invite(by, project)
+    return made and made['code']
+
+
 def sha(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -350,7 +356,7 @@ def setup() -> None:
         check('setup: the setup code does not join a project for someone already here',
               store.accept(code, 'ben') == {'ok': False, 'error': 'code'} and store.setup_code == code
               and store.look(code) is not None)
-        invite = store.invite('alex', ACME)
+        invite = code_for(store, 'alex', ACME)
         joined = store.join(invite, 'erin', HASH)
         check('setup: an account made by a demo manager\'s invite ends the setup code too',
               joined == {'ok': True, 'name': 'erin', 'project': ACME} and store.setup_code is None
@@ -365,18 +371,18 @@ def invites() -> None:
         store, projects, people, clock = with_account(folder)
         members = projects[ACME]['members']
         check('invite: only the project\'s manager can make one',
-              store.invite('ben', ACME) is None and store.invite('chloe', ACME) is None
-              and store.invite('dana', ACME) is None and store.invite('alex', BILLING) is None
-              and store.invite('alex', 'no-such-project') is None and store.invite('nobody', ACME) is None
+              code_for(store, 'ben', ACME) is None and code_for(store, 'chloe', ACME) is None
+              and code_for(store, 'dana', ACME) is None and code_for(store, 'alex', BILLING) is None
+              and code_for(store, 'alex', 'no-such-project') is None and code_for(store, 'nobody', ACME) is None
               and not (Path(folder) / 'invites.json').exists())
-        code = store.invite('alex', ACME)
-        check('invite: the manager gets a code', isinstance(code, str) and len(code) == 32, code)
+        code = code_for(store, 'alex', ACME)
+        check('invite: the manager gets a code', re.fullmatch(r'join_[A-Za-z0-9_-]{32}', code) is not None, code)
         check('invite: look says which project and who invited',
-              store.look(code) == {'kind': 'project', 'project': ACME, 'by': 'alex'}, store.look(code))
+              store.look(code) == {'kind': 'project', 'project': ACME, 'by': 'alex', 'for': ''}, store.look(code))
         check('invite: looking does not use it up', store.look(code) is not None and store.look(code) is not None)
         on_file = kept(folder, 'invites')
         check('invite: on file it is the SHA-256 of the code, with the project, who and when',
-              list(on_file) == [sha(code)] and set(on_file[sha(code)]) == {'project', 'by', 'made', 'expires'}
+              list(on_file) == [sha(code)] and set(on_file[sha(code)]) == {'id', 'project', 'by', 'for', 'made', 'expires'}
               and on_file[sha(code)]['project'] == ACME and on_file[sha(code)]['by'] == 'alex'
               and all(ISO.fullmatch(on_file[sha(code)][when]) for when in ('made', 'expires')), on_file)
 
@@ -400,7 +406,7 @@ def invites() -> None:
               and store.accept(code, 'dana') == {'ok': False, 'error': 'code'} and not store.has('finn')
               and kept(folder, 'invites') == {})
 
-        code = store.invite('alex', ACME)
+        code = code_for(store, 'alex', ACME)
         clock.forward(3 * DAY - 1)
         check('invite: one second short of 3 days it still works', store.look(code) is not None)
         clock.forward(1)
@@ -408,14 +414,14 @@ def invites() -> None:
               store.look(code) is None and store.join(code, 'finn', HASH) == {'ok': False, 'error': 'code'}
               and store.accept(code, 'dana') == {'ok': False, 'error': 'code'} and not store.has('finn'))
 
-        newer = store.invite('alex', ACME)
+        newer = code_for(store, 'alex', ACME)
         check('invite: making a new one tidies the ended ones out of the file',
               list(kept(folder, 'invites')) == [sha(newer)])
         codes = []
         for _ in range(21):
-            codes.append(store.invite('alex', ACME))
+            codes.append(code_for(store, 'alex', ACME))
             clock.forward(1)
-        other = store.invite('chloe', BILLING)
+        other = code_for(store, 'chloe', BILLING)
         check('invite: a project has at most 20 open; the oldest are dropped',
               store.look(newer) is None and store.look(codes[0]) is None
               and all(store.look(c) is not None for c in codes[1:])
@@ -465,10 +471,147 @@ def invites() -> None:
               and store.join(codes[5], 'finn', HASH) == {'ok': False, 'error': 'code'}
               and store.accept(codes[6], 'dana') == {'ok': False, 'error': 'code'} and not store.has('finn'))
         check('invite: the manager before can no longer invite, the new one can',
-              store.invite('alex', ACME) is None and store.look(store.invite('chloe', ACME)) is not None)
+              code_for(store, 'alex', ACME) is None and store.look(code_for(store, 'chloe', ACME)) is not None)
 
 
 # -------------------------------------------------------------- projects
+
+
+def open_invites() -> None:
+    with tempfile.TemporaryDirectory(prefix='hub-accounts-') as folder:
+        store, projects, people, clock = with_account(folder)
+        first = store.invite('alex', ACME, ' Finn\n\u202e Lee ' + 'x' * 100)
+        check('open: an invite comes with its code, id, who it is for and when it ends, and nothing else',
+              set(first) == {'code', 'id', 'for', 'expires'} and re.fullmatch(r'[0-9a-f]{8}', first['id']) is not None
+              and accounts_module.seconds_of(first['expires']) == int(clock.now) + 3 * DAY, first)
+        check('open: who it is for is one line of at most 60 visible characters',
+              first['for'].startswith('Finn Lee xxx') and len(first['for']) == 60, first['for'])
+        second = store.invite('alex', ACME)
+        clock.forward(1)
+        third = store.invite('alex', ACME, 'Gwen')
+        elsewhere = store.invite('chloe', BILLING, 'Hana')
+        listed = store.open_invites('alex', ACME)
+        check('open: the manager sees the project\'s own, newest first, two of one second included',
+              [i['id'] for i in listed] == [third['id'], second['id'], first['id']]
+              and [i['for'] for i in listed] == ['Gwen', '', first['for']], listed)
+        check('open: each says its id, who for and when, and never the code or its hash',
+              all(set(i) == {'id', 'for', 'made', 'expires'} and ISO.fullmatch(i['made']) and ISO.fullmatch(i['expires'])
+                  for i in listed)
+              and not any(value in json.dumps(listed) for made in (first, second, third)
+                          for value in (made['code'], sha(made['code']))), listed)
+        check('open: nobody but the manager sees them, or learns whether the project is there',
+              all(store.open_invites(who, ACME) is None for who in ('ben', 'chloe', 'dana', 'nobody'))
+              and store.open_invites('alex', BILLING) is None and store.open_invites('alex', 'nowhere') is None)
+
+        check('cancel: only the project\'s manager can, and only through that project',
+              not any(store.cancel_invite(who, ACME, first['id']) for who in ('ben', 'chloe', 'dana', 'nobody'))
+              and store.cancel_invite('alex', BILLING, first['id']) is False
+              and store.cancel_invite('alex', ACME, elsewhere['id']) is False
+              and store.cancel_invite('chloe', BILLING, first['id']) is False
+              and store.cancel_invite('alex', 'nowhere', first['id']) is False
+              and store.look(first['code']) is not None and store.look(elsewhere['code']) is not None)
+        check('cancel: an id that is not there, the code or its hash is a no',
+              not any(store.cancel_invite('alex', ACME, value)
+                      for value in ('00000000', '', first['code'], sha(first['code']))))
+        check('cancel: the manager can, and the code stops working for everyone',
+              store.cancel_invite('alex', ACME, first['id']) is True and store.look(first['code']) is None
+              and store.join(first['code'], 'finn', HASH) == {'ok': False, 'error': 'code'}
+              and store.arrive(first['code'], 'finn') == {'ok': False, 'error': 'code'}
+              and store.accept(first['code'], 'dana') == {'ok': False, 'error': 'code'})
+        check('cancel: it is off the list and off the file, and the others stay',
+              [i['id'] for i in store.open_invites('alex', ACME)] == [third['id'], second['id']]
+              and sha(first['code']) not in kept(folder, 'invites') and len(kept(folder, 'invites')) == 3)
+        check('cancel: a second time is a no', store.cancel_invite('alex', ACME, first['id']) is False)
+
+        store.accept(third['code'], 'dana')
+        check('open: a used one is gone from the list',
+              [i['id'] for i in store.open_invites('alex', ACME)] == [second['id']])
+        again = Accounts(Path(folder), *roster(), clock=clock)
+        check('open: ids and who they are for survive a restart',
+              again.open_invites('chloe', BILLING) == store.open_invites('chloe', BILLING)
+              and again.open_invites('chloe', BILLING)[0]['for'] == 'Hana')
+        clock.forward(3 * DAY)
+        check('open: an ended one is not listed and cannot be cancelled',
+              store.open_invites('alex', ACME) == [] and store.cancel_invite('alex', ACME, second['id']) is False)
+
+        old = store.invite('alex', ACME)
+        projects[ACME]['manager'], projects[ACME]['members'][:] = 'chloe', ['alex', 'ben']
+        check('open: a new manager does not see the one before\'s, whose codes no longer work',
+              store.open_invites('chloe', ACME) == [] and store.open_invites('alex', ACME) is None
+              and store.cancel_invite('alex', ACME, old['id']) is False)
+
+    with tempfile.TemporaryDirectory(prefix='hub-accounts-') as folder:
+        store, _, _, clock = with_account(folder)
+        codes = [code_for(store, 'alex', ACME) for _ in range(2)]
+        path = Path(folder) / 'invites.json'
+        older = {key: {field: entry[field] for field in ('project', 'by', 'made', 'expires')}
+                 for key, entry in kept(folder, 'invites').items()}
+        path.write_text(json.dumps(older))
+        first, again = (Accounts(Path(folder), *roster(), clock=clock) for _ in range(2))
+        listed = first.open_invites('alex', ACME)
+        check('older file: invites with no id and nobody named load, with an id each that a restart does not change',
+              len({i['id'] for i in listed}) == 2 and all(i['id'] and i['for'] == '' for i in listed)
+              and again.open_invites('alex', ACME) == listed, listed)
+        check('older file: ...that is not a piece of the code\'s hash',
+              not any(i['id'] in sha(code) for i in listed for code in codes))
+        check('older file: ...and they still work and can be cancelled',
+              first.cancel_invite('alex', ACME, listed[0]['id']) is True and first.look(codes[1]) is None
+              and first.accept(codes[0], 'dana')['ok'] is True)
+        for field in ('id', 'for'):
+            path.write_text(json.dumps({key: {**entry, field: 5} for key, entry in older.items()}))
+            check(f'damaged: an invite whose {field} is not text stops the start',
+                  isinstance(raised(lambda: fresh(folder)), ValueError))
+
+
+def arriving() -> None:
+    with tempfile.TemporaryDirectory(prefix='hub-accounts-') as folder:
+        store, projects, people, clock = fresh(folder)
+        setup_code = store.setup_code
+        check('arrive: the setup code is refused, whatever the name, and stays',
+              store.arrive(setup_code, 'finn') == {'ok': False, 'error': 'code'}
+              and store.arrive(setup_code, 'A') == {'ok': False, 'error': 'code'}
+              and store.look(setup_code) is not None and not store.has('finn') and 'finn' not in people)
+        code = code_for(store, 'alex', ACME)
+        check('arrive: refusals come in the same order as join\'s',
+              store.arrive(code + 'x', 'A') == {'ok': False, 'error': 'code'}
+              and store.arrive(code, 'A') == {'ok': False, 'error': 'name'}
+              and store.arrive(code, 'pm') == {'ok': False, 'error': 'name'}
+              and store.arrive(code, 'ben') == {'ok': False, 'error': 'taken'})
+        projects[BILLING]['members'].append('zed')
+        check('arrive: a name a project still lists is taken',
+              store.arrive(code, 'zed') == {'ok': False, 'error': 'taken'})
+        projects[BILLING]['members'].remove('zed')
+        check('arrive: none of that used up the code or changed anything',
+              store.look(code) is not None and projects == roster()[0] and people == roster()[1])
+        came = store.arrive(code, 'finn')
+        check('arrive: a project code makes the account and puts it on the project',
+              came == {'ok': True, 'name': 'finn', 'project': ACME} and store.has('finn') and 'finn' in people
+              and projects[ACME]['members'] == ['ben', 'chloe', 'finn'] and kept(folder, 'projects') == projects, came)
+        check('arrive: the code works once',
+              store.look(code) is None and store.arrive(code, 'gwen') == {'ok': False, 'error': 'code'}
+              and not store.has('gwen') and kept(folder, 'invites') == {})
+        check('arrive: there is an account now, so the setup code has ended',
+              store.setup_code is None and store.look(setup_code) is None)
+        check('arrive: the account has no password on file', kept(folder, 'accounts')['finn']['password'] == '')
+        stored = store.signin_begin('finn', '10.0.0.1')['stored']
+        check('arrive: no password opens it: it is checked like a name that does not exist',
+              stored == store.signin_begin('ghost', '10.0.0.1')['stored']
+              and not any(verify_password(value, typed) for value in ('', stored) for typed in ('', PASSWORD, 'finn')))
+        code = code_for(store, 'alex', ACME)
+        check('arrive: someone who has an account cannot be arrived as, with or without a password',
+              store.arrive(code, 'finn') == {'ok': False, 'error': 'taken'}
+              and store.join(code, 'finn', HASH) == {'ok': False, 'error': 'taken'}
+              and store.join(code, 'dana', HASH)['ok'] is True
+              and store.arrive(code_for(store, 'alex', ACME), 'dana') == {'ok': False, 'error': 'taken'})
+        code = code_for(store, 'alex', ACME)
+        check('join: having no password is only for arrive',
+              store.join(code, 'gwen', '') == {'ok': False, 'error': 'password'} and not store.has('gwen')
+              and store.look(code) is not None)
+        clock.forward(3 * DAY)
+        check('arrive: an ended code is refused', store.arrive(code, 'gwen') == {'ok': False, 'error': 'code'})
+        again = Accounts(Path(folder), *roster(), clock=clock)
+        check('arrive: the account survives a restart, still with no password',
+              again.has('finn') and again.signin_begin('finn', '10.0.0.1')['stored'] == stored)
 
 
 def projects_and_members() -> None:
@@ -482,8 +625,8 @@ def projects_and_members() -> None:
         check('project: it is saved',
               kept(folder, 'projects') == projects and 'night-shift' in kept(folder, 'projects'))
         check('project: its manager can invite to it at once',
-              store.look(store.invite('dana', 'night-shift'))
-              == {'kind': 'project', 'project': 'night-shift', 'by': 'dana'})
+              store.look(code_for(store, 'dana', 'night-shift'))
+              == {'kind': 'project', 'project': 'night-shift', 'by': 'dana', 'for': ''})
         bad = ['A', 'Night', 'x', '', 'two words', 'p' * 33, '-dash', 'pm', *FILES]
         answers = [store.create_project('dana', project) for project in bad]
         check('project: an id of the wrong shape, or a reserved one, is refused',
@@ -519,12 +662,13 @@ def projects_and_members() -> None:
               store.remove_member('alex', ACME, 'dana') is False
               and store.remove_member('alex', 'nowhere', 'ben') is False
               and not (Path(folder) / 'projects.json').exists())
-        mine = store.invite('alex', ACME)
+        mine = code_for(store, 'alex', ACME)
         check('remove: the manager removes a member',
               store.remove_member('alex', ACME, 'ben') is True and members == ['chloe'])
         check('remove: the shared list was changed in place, and saved',
               projects[ACME]['members'] is members and kept(folder, 'projects')[ACME]['members'] == ['chloe'])
-        check('remove: the manager\'s own open invites are kept', store.look(mine) is not None)
+        check('remove: the project\'s open invites end: the removed person may hold one', store.look(mine) is None and kept(folder, 'invites') == {})
+        mine = code_for(store, 'alex', ACME)
         check('remove: removing again is a no', store.remove_member('alex', ACME, 'ben') is False)
         check('remove: the removed person is still on the hub, and on their other projects',
               'ben' in people and store.start_session('ben') is not None)
@@ -535,12 +679,12 @@ def projects_and_members() -> None:
               sha(mine) in kept(folder, 'invites') and store.look(mine) is None)
         check('remove: removing a member also drops the project\'s invites that are not the manager\'s',
               store.remove_member('chloe', ACME, 'ben') is True and kept(folder, 'invites') == {})
-        elsewhere = store.invite('chloe', BILLING)
-        hers = store.invite('chloe', ACME)
+        elsewhere = code_for(store, 'chloe', BILLING)
+        hers = code_for(store, 'chloe', ACME)
         members.append('ben')
-        check('remove: ...and leaves the manager\'s, here and on other projects',
+        check('remove: ...and leaves those to other projects',
               store.remove_member('chloe', ACME, 'ben') is True
-              and store.look(hers) is not None and store.look(elsewhere) is not None)
+              and store.look(hers) is None and store.look(elsewhere) is not None)
 
 
 # ---------------------------------------------------------------- sign-in
@@ -816,7 +960,7 @@ def sessions() -> None:
         people.discard('chloe')  # she leaves the hub, and nobody presents her session or token meanwhile
         projects[ACME]['members'].remove('chloe')  # ...and is taken off the projects' lists
         projects[BILLING]['manager'] = 'alex'
-        code = store.invite('alex', ACME)
+        code = code_for(store, 'alex', ACME)
         joined = store.join(code, 'chloe', OTHER_HASH)
         check('session: a newcomer who takes a name that left the hub does not get what was kept under it',
               joined == {'ok': True, 'name': 'chloe', 'project': ACME} and store.has('chloe')
@@ -905,7 +1049,7 @@ def tokens() -> None:
         store, projects, people, clock = with_account(folder)
         made = store.new_token('dana', 'laptop')
         check('token: a new one comes with its id, the token, label and times, and nothing else',
-              isinstance(made, dict) and set(made) == {'id', 'token', 'label', 'created', 'expires'}, made)
+              isinstance(made, dict) and set(made) == {'id', 'token', 'label', 'manage', 'created', 'expires'}, made)
         token = made['token']
         check('token: it is hub_ and 32 random bytes', token.startswith('hub_') and len(token) == 4 + 43
               and re.fullmatch(r'hub_[A-Za-z0-9_-]{43}', token) is not None, token)
@@ -921,14 +1065,14 @@ def tokens() -> None:
         on_file = kept(folder, 'tokens')
         check('token: on file it is the SHA-256 of the token, with whose, the label and when',
               list(on_file) == [sha(token)]
-              and set(on_file[sha(token)]) == {'id', 'name', 'label', 'created', 'last_used', 'expires'}
+              and set(on_file[sha(token)]) == {'id', 'name', 'label', 'manage', 'created', 'last_used', 'expires'}
               and on_file[sha(token)]['name'] == 'dana' and on_file[sha(token)]['label'] == 'laptop', on_file)
         check('token: a session value is not a token and a token is not a session',
               store.session(token) is None and store.token_owner(store.start_session('dana')) is None)
 
         listed = store.tokens('dana')
         check('token: the list shows id, label and times, and never the token or its hash',
-              len(listed) == 1 and set(listed[0]) == {'id', 'label', 'created', 'last_used', 'expires'}
+              len(listed) == 1 and set(listed[0]) == {'id', 'label', 'manage', 'created', 'last_used', 'expires'}
               and listed[0]['id'] == made['id'] and listed[0]['label'] == 'laptop'
               and listed[0]['created'] == made['created']
               and listed[0]['expires'] == made['expires'] and token not in json.dumps(listed)
@@ -1025,6 +1169,47 @@ def tokens() -> None:
 # ------------------------------------------------- the files, and a restart
 
 
+def managing_tokens() -> None:
+    with tempfile.TemporaryDirectory(prefix='hub-accounts-') as folder:
+        store, _, people, clock = with_account(folder)
+        plain, manages = store.new_token('dana', 'asks'), store.new_token('dana', 'leads', manage=True)
+        check('manage: a token may manage only if it was made for that',
+              plain['manage'] is False and manages['manage'] is True
+              and store.token_info(plain['token']) == {'name': 'dana', 'manage': False}
+              and store.token_info(manages['token']) == {'name': 'dana', 'manage': True})
+        check('manage: anything but True is no',
+              not any(store.new_token('ben', '', odd)['manage'] for odd in (None, 0, 1, 'true', 'no', [True])))
+        check('manage: the list says which may',
+              [(t['label'], t['manage']) for t in store.tokens('dana')] == [('leads', True), ('asks', False)])
+        check('manage: a token nobody was given says nothing',
+              store.token_info(manages['token'] + 'x') is None and store.token_info(manages['id']) is None
+              and store.token_info(sha(manages['token'])) is None)
+        check('manage: the owner is told as before', store.token_owner(manages['token']) == 'dana')
+        again = Accounts(Path(folder), *roster(), clock=clock)
+        check('manage: it survives a restart',
+              again.token_info(manages['token']) == {'name': 'dana', 'manage': True}
+              and again.token_info(plain['token']) == {'name': 'dana', 'manage': False})
+
+        path = Path(folder) / 'tokens.json'
+        older = {key: {k: v for k, v in entry.items() if k != 'manage'} for key, entry in kept(folder, 'tokens').items()}
+        path.write_text(json.dumps(older))
+        again = Accounts(Path(folder), *roster(), clock=clock)
+        check('older file: tokens that do not say may not manage, and still work',
+              again.token_info(manages['token']) == {'name': 'dana', 'manage': False}
+              and not any(t['manage'] for t in again.tokens('dana')))
+        path.write_text(json.dumps({key: {**entry, 'manage': 'yes'} for key, entry in older.items()}))
+        check('damaged: a token whose manage is not true or false stops the start',
+              isinstance(raised(lambda: fresh(folder)), ValueError))
+
+        store.drop_token('dana', manages['id'])
+        check('manage: a dropped token says nothing', store.token_info(manages['token']) is None)
+        clock.forward(90 * DAY)
+        check('manage: one past its time says nothing', store.token_info(plain['token']) is None)
+        hers = store.new_token('chloe', 'hers', manage=True)
+        people.discard('chloe')
+        check('manage: one of someone no longer on the hub says nothing', store.token_info(hers['token']) is None)
+
+
 def files_and_restart() -> None:
     with tempfile.TemporaryDirectory(prefix='hub-accounts-') as folder:
         said, logged = io.StringIO(), io.StringIO()
@@ -1035,11 +1220,11 @@ def files_and_restart() -> None:
                 store, projects, people, clock = fresh(folder)
                 secrets_seen = [PASSWORD, OTHER_PASSWORD, store.setup_code]
                 store.join(store.setup_code, 'dana', HASH)
-                used_invite, open_invite, dead_invite = (store.invite('alex', ACME) for _ in range(3))
+                used_invite, open_invite, dead_invite = (code_for(store, 'alex', ACME) for _ in range(3))
                 store.join(used_invite, 'erin', OTHER_HASH)
                 store.create_project('erin', 'night-shift')
-                erins_invite = store.invite('erin', 'night-shift')
-                store.accept(store.invite('erin', 'night-shift'), 'dana')
+                erins_invite = code_for(store, 'erin', 'night-shift')
+                store.accept(code_for(store, 'erin', 'night-shift'), 'dana')
                 danas, erins, bens = (store.start_session(name) for name in ('dana', 'erin', 'ben'))
                 ended = store.start_session('dana')
                 store.end_session(ended)
@@ -1108,7 +1293,7 @@ def files_and_restart() -> None:
 
         # ---- a second store on the same folder: what a restart of the hub sees
         clock.forward(DAY)
-        late_invite = store.invite('alex', ACME)
+        late_invite = code_for(store, 'alex', ACME)
         before = {path.name: path.read_bytes() for path in sorted(Path(folder).iterdir())}
         new_projects, new_people = {}, set()
         again = Accounts(Path(folder), new_projects, new_people, reserved=('pm',), clock=clock)
@@ -1139,8 +1324,8 @@ def files_and_restart() -> None:
         check('restart: a demo member the hub no longer lists has no session or token',
               again.session(bens) is None and again.token_owner(bens_token['token']) is None)
         check('restart: invites survive',
-              again.look(erins_invite) == {'kind': 'project', 'project': 'night-shift', 'by': 'erin'}
-              and again.look(open_invite) == {'kind': 'project', 'project': ACME, 'by': 'alex'}
+              again.look(erins_invite) == {'kind': 'project', 'project': 'night-shift', 'by': 'erin', 'for': ''}
+              and again.look(open_invite) == {'kind': 'project', 'project': ACME, 'by': 'alex', 'for': ''}
               and again.look(used_invite) is None)
         joined = again.join(open_invite, 'finn', HASH)
         check('restart: ...and still work, once',
@@ -1176,8 +1361,8 @@ def files_and_restart() -> None:
         store, projects, people, _ = fresh(folder)
         same_projects, same_people, members = projects, people, projects[ACME]['members']
         store.join(store.setup_code, 'dana', HASH)
-        store.join(store.invite('alex', ACME), 'erin', HASH)
-        store.accept(store.invite('chloe', BILLING), 'dana')
+        store.join(code_for(store, 'alex', ACME), 'erin', HASH)
+        store.accept(code_for(store, 'chloe', BILLING), 'dana')
         store.create_project('dana', 'night-shift')
         store.remove_member('alex', ACME, 'ben')
         check('shared: projects and people are the very objects the store was given, changed in place',
@@ -1233,7 +1418,7 @@ def files_and_restart() -> None:
 def wrong_types() -> None:
     with tempfile.TemporaryDirectory(prefix='hub-accounts-') as folder:
         store, projects, people, clock = with_account(folder)
-        code = store.invite('alex', ACME)
+        code = code_for(store, 'alex', ACME)
         session, token = store.start_session('dana'), store.new_token('dana', 'laptop')
         before = (json.dumps(projects, sort_keys=True), set(people))
 
@@ -1265,6 +1450,13 @@ def wrong_types() -> None:
               + [lambda a=a: store.join(code, a, HASH) for a in ODD]
               + [lambda a=a: store.join(code, 'finn', a) for a in ODD]
               + [lambda a=a: store.join(a, 'finn', HASH) for a in ODD], refused)
+        quiet('odd: open_invites', [lambda a=a: store.open_invites(*a) for a in two]
+              + [lambda a=a: store.open_invites('alex', a) for a in ODD], lambda r: r is None)
+        quiet('odd: cancel_invite', [lambda a=a: store.cancel_invite(*a) for a in three]
+              + [lambda a=a: store.cancel_invite('alex', ACME, a) for a in ODD], lambda r: r is False)
+        quiet('odd: arrive', [lambda a=a: store.arrive(*a) for a in two]
+              + [lambda a=a: store.arrive(code, a) for a in ODD] + [lambda a=a: store.arrive(a, 'finn') for a in ODD],
+              refused)
         quiet('odd: accept', [lambda a=a: store.accept(*a) for a in two]
               + [lambda a=a: store.accept(code, a) for a in ODD] + [lambda a=a: store.accept(a, 'dana') for a in ODD],
               refused)
@@ -1306,8 +1498,11 @@ def wrong_types() -> None:
         quiet('odd: new_token with an odd label', [lambda a=a: store.new_token('ben', a) for a in ODD[:9]],
               lambda r: isinstance(r, dict) and isinstance(r['label'], str) and len(r['label']) <= 60)
         quiet('odd: tokens', [lambda a=a: store.tokens(*a) for a in one], lambda r: r == [])
+        quiet('odd: invite for an odd someone', [lambda a=a: store.invite('chloe', BILLING, a) for a in ODD],
+              lambda r: isinstance(r, dict) and isinstance(r['for'], str) and len(r['for']) <= 60)
         quiet('odd: drop_token', [lambda a=a: store.drop_token(*a) for a in two]
               + [lambda a=a: store.drop_token('dana', a) for a in ODD], lambda r: r is False)
+        quiet('odd: token_info', [lambda a=a: store.token_info(*a) for a in one], lambda r: r is None)
         quiet('odd: token_owner', [lambda a=a: store.token_owner(*a) for a in one], lambda r: r is None)
         check('odd: none of that dropped a real token', store.token_owner(token['token']) == 'dana')
         quiet('odd: password_problem', [lambda a=a: password_problem(*a) for a in two],
@@ -1317,7 +1512,9 @@ def wrong_types() -> None:
         long_time = time.perf_counter()
         huge = 'x' * 20_000_000
         for call in (lambda: store.session(huge), lambda: store.token_owner(huge), lambda: store.look(huge),
-                     lambda: store.join(huge, huge, huge), lambda: store.accept(huge, huge), lambda: store.has(huge),
+                     lambda: store.join(huge, huge, huge), lambda: store.arrive(huge, huge),
+                     lambda: store.invite('alex', ACME, huge), lambda: store.cancel_invite('alex', ACME, huge),
+                     lambda: store.accept(huge, huge), lambda: store.has(huge),
                      lambda: store.signin_begin(huge, huge), lambda: store.signin_end(huge, huge, False),
                      lambda: store.new_token('dana', huge), lambda: store.create_project('dana', huge),
                      lambda: store.invite('alex', huge), lambda: store.remove_member('alex', huge, huge),
@@ -1337,8 +1534,8 @@ def wrong_types() -> None:
               and one_word.create_project('ben', 'pp') == {'ok': True, 'id': 'pp'})
 
 
-GROUPS = [names_and_passwords, hashing, setup, invites, projects_and_members, signing_in, sessions, tokens,
-          files_and_restart, wrong_types]
+GROUPS = [names_and_passwords, hashing, setup, invites, open_invites, arriving, projects_and_members, signing_in,
+          sessions, tokens, managing_tokens, files_and_restart, wrong_types]
 
 
 if __name__ == '__main__':

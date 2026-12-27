@@ -9,20 +9,35 @@ message.
                  /api/agents?project=...    (questions to people's information agents: live.py)
                  /api/main/...              (each project's main agent: main_agent.py)
                  POST /mcp                  (the same, as tools for a coding agent: mcp_door.py)
-    Agents join  POST /api/connect-code     a member gets a one-time code
-                 GET  /install, /agent/mac  what that member pastes, and the program it fetches (public)
-                 POST /api/agent/claim      the agent trades the code for its own key (public)
-                 WS   /agent/ws             the agent's line, opened with that key
-    My account   /api/me, /api/signin, /api/signout, /api/join, /api/invites, /api/projects,
-                 /api/tokens, /api/password (accounts.py)
+    Joining      POST /api/invites          the lead gets one message to send to a teammate (leads.py);
+                 GET, DELETE                ...and sees, or takes back, the ones not used yet
+                 GET  /install, /agent/mac  what the command in it fetches: a script, and the program (public)
+                 POST /api/agent/join       the program trades the invite for a place on the project and
+                                            its own key, in one step (public: the code is the credential)
+                 POST /api/connect-code     someone on the project already gets a one-time code
+                 POST /api/agent/claim      ...which their agent trades for its own key (public)
+    With an      WS   /agent/ws             the agent's line
+    agent's key  GET  /api/agent/brief      what the lead wrote: read when a session starts
+                 POST /api/agent/check      "is a teammate on this already?"
+                 POST /api/agent/ask        one question to the project's main agent
+                 GET  /api/agent/news       what the owner has not heard yet: offers, answers, a new goal
+                 POST /api/agent/work       close a note on the shared list, or leave work to someone (work.py)
+    My account   /api/me, /api/signin, /api/signout, /api/join, /api/projects, /api/tokens,
+                 /api/password (accounts.py)
 
 Who is calling is settled in one place (Auth, below), before any route:
   - a browser has a session cookie, from signing in with a name and a password. A cookie
     counts only on /api/..., and a call that changes anything must come from the hub's own
     pages (its Origin is checked);
   - a coding agent or a tool sends "Authorization: Bearer <personal token>", made on the
-    Settings page. That works on /api and /mcp;
-  - an information agent has its own key, from a one-time code (live.py).
+    Settings page. That works on /api and /mcp. Over /mcp it may start projects and invite people
+    only if it was made for that ("manage"); on /api those calls are for the page alone;
+  - an information agent has its own key, from an invite or a one-time code (live.py). It belongs to
+    one person on one project, and it opens the calls listed above, as that person, on that
+    project, and nothing else. Nothing in a message can change who or which project. So whoever
+    holds the key can read what that person's coding agent could: the brief, and what teammates'
+    agents answer. All it can change is that person's own notes and offers on the shared list. It
+    cannot invite anyone, or see another project.
 With HUB_SIGNIN=tailscale there is nothing to sign in to. `tailscale serve` on this machine is
 the proxy, only devices on the tailnet can reach it, and it writes on each request who the
 device's owner is (Tailscale-User-Login, which it removes if a caller sent it). That takes the
@@ -30,6 +45,10 @@ place of the session cookie, under the same rules. A request without it, which i
 traffic (Funnel) or a tagged device sends, is from nobody. Passwords, the setup link and the
 sign-in and sign-out calls are off. What this trusts: any program on a person's own device is
 that person to the hub, and any program on the hub's own machine could write the header itself.
+
+Who joins with an invite (/api/agent/join) is, with Tailscale, the owner of the device, whatever
+name the call gives. On a hub with passwords it is a new account with no password, under a name
+nobody has yet: an account that exists cannot be taken this way.
 
 The pages and the doors that take a code or a password need none of these.
 
@@ -56,6 +75,7 @@ import json
 import os
 import re
 import secrets
+import unicodedata
 
 from contextlib import asynccontextmanager
 from email.errors import HeaderParseError
@@ -73,15 +93,18 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket
 
 from accounts import Accounts, dummy_hash, hash_password, password_problem, verify_password
-from accounts import INVITE_TTL_S, SESSION_TTL_S
+from accounts import SESSION_TTL_S
 from accounts import NAME as PERSON
+from board import Board
+from leads import Leads
 from live import Budget, Live, code_shaped, seconds
 from main_agent import PROVIDER, Anthropic, MainAgent, Refused
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp_door import create_mcp
+from mcp_door import Say, answer_from, create_mcp, main_answer_from, render_brief, render_check, render_main, render_news
 from projects import Projects
 from rules import same_secret
 from vault import Ledger, Vault, master_key
+from work import Work
 
 
 HERE = Path(__file__).parent
@@ -209,7 +232,7 @@ PEOPLE: set[str] = set(MEMBERS)
 # Names nobody may take: the hub's own.
 RESERVED = {
     'pm', 'hub', 'admin', 'everyone', 'shelves', 'setup-link', 'agents', 'live_saved', 'live_held', 'live_history',
-    'pm_reports', 'accounts', 'sessions', 'tokens', 'invites', 'projects', 'main', 'main-agent',
+    'pm_reports', 'board', 'accounts', 'sessions', 'tokens', 'invites', 'projects', 'main', 'main-agent',
 }
 accounts = Accounts(STATE, PROJECTS, PEOPLE, reserved=RESERVED)
 manager = Projects(PROJECTS)
@@ -220,22 +243,31 @@ main_agent = MainAgent(
     live, manager, STATE / 'main', Vault(STATE / 'main', master_key(STATE)), Ledger(STATE / 'main'),
     Anthropic(os.environ.get('HUB_MODEL_URL') or PROVIDER),
 )
+work = Work(live, Board(STATE), main_agent)  # who has started what, and who has the better start (work.py)
+leads = Leads(accounts, main_agent, URL, tailscale=TAILSCALE)  # what a lead does, on the page and over MCP (leads.py)
 
 
 # ------------------------------------------------------- authentication
 
 
-# No sign-in needed here: the pages hold no data; an agent claiming its key has its one-time
-# code; signing in and joining carry a password or an invite code, which those endpoints check
-# themselves; signing out needs nothing.
+# No sign-in needed here: the pages hold no data; an agent getting its key has a one-time code or
+# an invite, and one that has its key shows it to the call itself; signing in and joining carry a
+# password or an invite code, which those endpoints check themselves; signing out needs nothing.
 PUBLIC_PATHS = (
-    '/', '/dashboard', '/signin', '/join', '/install', '/agent/mac', '/api/agent/claim',
+    '/', '/dashboard', '/signin', '/join', '/install', '/agent/mac', '/api/agent/claim', '/api/agent/join',
+    '/api/agent/brief', '/api/agent/check', '/api/agent/ask',
+    '/api/agent/news', '/api/agent/work',
     '/api/signin', '/api/signout', '/api/invites/look', '/api/join',
 )
 # The session cookie. "__Host-" makes a browser keep it only if it came over HTTPS, for this
 # exact host and every path. On a developer's own machine the hub is plain HTTP, so no prefix.
 COOKIE = '__Host-hub' if PUBLIC_URL else 'hub_session'
 SESSION_SECONDS = int(SESSION_TTL_S)  # as long as accounts.py keeps a session
+# Everything under here is for the program on someone's machine, which proves itself its own way.
+# Neither a cookie nor Tailscale's word signs anyone in there: a wrong code must not make an account.
+AGENT_CALLS = '/api/agent/'
+# These two turn away any request with an Origin at all, a stricter rule than the one in Auth.
+CODE_CALLS = ('/api/agent/claim', '/api/agent/join')
 UNSAFE = ('POST', 'PUT', 'PATCH', 'DELETE')
 
 
@@ -335,10 +367,13 @@ class Caller:
     browser session, whose value is kept so it can be ended), 'tailscale', or '' for nobody.
 
     `by_browser` is the middle two: a browser adds them by itself to whatever page makes it call,
-    so those calls must show they come from the hub's own pages. They may do what a token may not."""
+    so those calls must show they come from the hub's own pages. They may do what a token may not.
 
-    def __init__(self, name: str | None = None, how: str = '', session: str = '') -> None:
-        self.name, self.how, self.session = name, how, session
+    `manage`: a token whose owner lets it start projects and invite people over MCP. A demo token may
+    too: it works on this machine only."""
+
+    def __init__(self, name: str | None = None, how: str = '', session: str = '', manage: bool = False) -> None:
+        self.name, self.how, self.session, self.manage = name, how, session, manage
         self.by_browser = how in ('cookie', 'tailscale')
 
 
@@ -351,19 +386,29 @@ def shown_name(scope) -> str:
         return ''
 
 
+def tailscale_login(scope) -> str:
+    """The login of the device's owner, or '' if Tailscale named nobody."""
+    login = header_of(scope, b'tailscale-user-login').strip()
+    # One login and nothing else: a header sent twice is joined with a comma, and matches nothing.
+    return login if re.fullmatch(r'[^\s,]{1,200}', login) else ''
+
+
 def who_calls(scope) -> Caller:
     """A bearer token if one is sent (and then nothing else is tried), else the session cookie.
     The cookie counts only on /api/...: the door made for tools (/mcp)
     takes a token, so a web page cannot drive it through someone's browser."""
+    if scope['path'].startswith(AGENT_CALLS):
+        return Caller()
     header = header_of(scope, b'authorization')
     if header:
         token = bearer(header)
-        name = accounts.token_owner(token) or member_for(token)
-        return Caller(name, 'token') if name else Caller()
+        if info := accounts.token_info(token):
+            return Caller(info['name'], 'token', manage=info['manage'])
+        name = member_for(token)
+        return Caller(name, 'token', manage=True) if name else Caller()
     if TAILSCALE:
-        login = header_of(scope, b'tailscale-user-login').strip()
-        # One login and nothing else: a header sent twice is joined with a comma, and matches nothing.
-        if not scope['path'].startswith('/api/') or not re.fullmatch(r'[^\s,]{1,200}', login):
+        login = tailscale_login(scope)
+        if not scope['path'].startswith('/api/') or not login:
             return Caller()
         return Caller(accounts.by_login(login, shown_name(scope)), 'tailscale')
     value = session_cookie(scope)
@@ -403,8 +448,7 @@ class Auth:
         # a call comes from (Origin) on every one of these, and another site's page cannot
         # forge it. With a cookie the Origin must be there and be ours; without one, a foreign
         # Origin is still turned away, so no other site can sign a browser in or out either.
-        # (/api/agent/claim has its own, stricter rule: no Origin at all.)
-        if path.startswith('/api/') and method in UNSAFE and path != '/api/agent/claim':
+        if path.startswith('/api/') and method in UNSAFE and path not in CODE_CALLS:
             origin = header_of(scope, b'origin')
             if (origin and not own_origin(scope, origin)) or (caller.by_browser and not origin):
                 return await refusal(403, "this call must come from the hub's own pages")(scope, receive, send)
@@ -606,7 +650,6 @@ waiting = {'signin': 0}
 # A fixed set of locks shared out by name, so that made-up names cannot make it grow.
 SIGNIN_LOCKS = [asyncio.Lock() for _ in range(64)]
 MAX_SECRET_CHARS = 200  # the longest password or code read at all
-INVITE_SECONDS = int(INVITE_TTL_S)  # how long accounts.py keeps an invite
 SETUP_LINK = STATE / 'setup-link.txt'
 
 NOT_A_CODE = {'error': 'That link is not valid, was already used, or has run out. Ask for a new one.'}
@@ -657,6 +700,10 @@ def page_only(request: Request) -> JSONResponse | None:
     if not caller(request).by_browser:
         return refusal(403, 'Do this on the hub\'s web page' + ('.' if TAILSCALE else ', signed in with your password.'))
     return None
+
+
+def said_no(no: Refused) -> JSONResponse:
+    return too_many({'error': no.error, 'retry_after': 3600}) if no.status == 429 else refusal(no.status, no.error)
 
 
 def short_text(value, limit: int = MAX_SECRET_CHARS) -> str | None:
@@ -741,7 +788,10 @@ async def invite_look(request: Request) -> JSONResponse:
         return wait_reply(wait)
     code = short_text((await json_body(request)).get('code'))
     found = accounts.look(code) if code else None
-    return JSONResponse(found) if found else wrong_code(address)
+    if not found:
+        return wrong_code(address)
+    # Who it is for is the lead's own note, so it is not shown to whoever holds the code.
+    return JSONResponse({k: v for k, v in found.items() if k != 'for'})
 
 
 async def join(request: Request) -> JSONResponse:
@@ -791,27 +841,36 @@ async def join(request: Request) -> JSONResponse:
 async def project_new(request: Request) -> JSONResponse:
     if refused := page_only(request):
         return refused
-    project = (await json_body(request)).get('id')
-    project = project.strip().lower() if isinstance(project, str) else ''
-    result = accounts.create_project(request.user.username, project)
-    if result['ok']:
-        return JSONResponse({'id': result['id']})
-    if result['error'] == 'taken':
-        return refusal(409, 'A project with that name exists already. Pick another name.')
-    if result['error'] == 'limit':
-        return refusal(409, 'You manage as many projects as one person can.')
-    return refusal(400, 'A project name is 2 to 32 characters: lower-case letters, digits, "_", "." or "-".')
+    body = await json_body(request)
+    try:
+        return JSONResponse(leads.create(request.user.username, body.get('id'), body.get('goal') or '', body.get('not_doing') or ''))
+    except Refused as no:
+        return said_no(no)
 
 
 async def invite_new(request: Request) -> JSONResponse:
     if refused := page_only(request):
         return refused
-    code = accounts.invite(request.user.username, (await json_body(request)).get('project'))
-    if code is None:
-        return refusal(404, 'Only the manager of that project can invite people to it.')
-    # The code rides after the "#": a browser never sends that part to any server, so the code
-    # is in no log on the way, and the join page takes it out of the address bar at once.
-    return JSONResponse({'link': f'{URL}/join#{code}', 'expires_in': INVITE_SECONDS})
+    body = await json_body(request)
+    try:
+        made = leads.invite(request.user.username, body.get('project'), body.get('for'))
+    except Refused as no:
+        return said_no(no)
+    return JSONResponse({k: made[k] for k in ('link', 'message', 'first', 'id', 'for', 'expires_in')})
+
+
+async def invites_open(request: Request) -> JSONResponse:
+    if refused := page_only(request):
+        return refused
+    waiting_for = accounts.open_invites(request.user.username, request.query_params.get('project'))
+    return refusal(404, 'You do not lead a project with that name.') if waiting_for is None else JSONResponse(waiting_for)
+
+
+async def invite_cancel(request: Request) -> JSONResponse:
+    if refused := page_only(request):
+        return refused
+    gone = accounts.cancel_invite(request.user.username, request.path_params['project'], request.path_params['id'])
+    return JSONResponse({'ok': True}) if gone else refusal(404, 'No such open invite on a project you lead.')
 
 
 async def member_remove(request: Request) -> JSONResponse:
@@ -819,8 +878,9 @@ async def member_remove(request: Request) -> JSONResponse:
         return refused
     project, name = request.path_params['project'], request.path_params['name']
     if not accounts.remove_member(request.user.username, project, name):
-        return refusal(404, 'No such member on a project you manage.')
+        return refusal(404, 'No such member on a project you lead.')
     live.forget_agent(name, project)  # their agent's key for this project stops working now
+    work.board.forget(name, project)
     return JSONResponse({'ok': True})
 
 
@@ -831,8 +891,9 @@ async def tokens_list(request: Request) -> JSONResponse:
 async def token_new(request: Request) -> JSONResponse:
     if refused := page_only(request):
         return refused
-    label = (await json_body(request)).get('label')
-    made = accounts.new_token(request.user.username, label if isinstance(label, str) else '')
+    body = await json_body(request)
+    label = body.get('label')
+    made = accounts.new_token(request.user.username, label if isinstance(label, str) else '', manage=body.get('manage') is True)
     return JSONResponse(made) if made else refusal(409, 'You have 10 tokens already. Remove one first.')
 
 
@@ -929,6 +990,155 @@ async def agent_claim(request: Request) -> JSONResponse:
     return not_valid
 
 
+def name_from(label: str) -> str:
+    """A name on the hub from the lead's note of who an invite is for ("Ben Tan" is ben), or ''."""
+    word = (label.split() or [''])[0].partition('@')[0]
+    name = re.sub(r'[^a-z0-9_.-]', '', unicodedata.normalize('NFKD', word).lower()).strip('_.-')
+    return name if PERSON.fullmatch(name) else ''
+
+
+# Someone with an account signs in to use a code, or shows an agent key. A name alone does not prove that it is them.
+TAKEN_HERE = (
+    f'Someone with that name is on this hub already. If it is you and you have a password, open {URL}/join#THE_CODE in your '
+    'browser instead, with your code in it. Without a password you need another name here.'
+)
+
+
+async def agent_join(request: Request) -> JSONResponse:
+    """Public: an invite is the credential. In one step, the person who was sent it is on the project and
+    the program they ran has its key, which is shown this once. A program that is connected already sends
+    the key it has, and then it is that key's owner who joins."""
+    # Unknown, used and expired look the same, here too.
+    not_valid = JSONResponse({'error': 'that code is not valid'}, status_code=404)
+    if 'origin' in request.headers or not sent_as_json(request):  # a web page, not an agent (see agent_claim)
+        return not_valid
+    address = caller_address(request.scope)
+    if wait := knock(KNOCKS, address):
+        return wait_reply(wait)
+    login = tailscale_login(request.scope) if TAILSCALE else ''
+    if TAILSCALE and not login:
+        return refusal(401, 'The hub cannot tell whose device this is. Turn Tailscale on, signed in as yourself, and try again.')
+    body = await json_body(request)
+    code = short_text(body.get('code'))
+    if code is None:
+        return not_valid
+    # Looked at first: a wrong code must neither make an account nor learn which names are taken.
+    found = accounts.look(code)
+    if found is None or found['kind'] != 'project':  # the setup link is for the hub's first person, on the page
+        wait = knock(WRONG_CODES, address)
+        return wait_reply(wait) if wait else not_valid
+    if TAILSCALE:
+        joined = accounts.accept(code, accounts.by_login(login, shown_name(request.scope)))
+    elif known := live.agent_of(bearer(request.headers.get('authorization', ''))):
+        joined = accounts.accept(code, known[0])
+    else:
+        joined = accounts.arrive(code, given_name(body.get('name'), found.get('for', '')))
+    if not joined['ok']:  # the code is as good as it was
+        if joined['error'] == 'taken':
+            return JSONResponse({'error': TAKEN_HERE, 'field': 'name'}, status_code=409)
+        if joined['error'] == 'name':
+            asked = '' if 'name' in body else 'Say what your teammates should call you. '
+            return JSONResponse({'error': asked + NAME_RULE, 'field': 'name'}, status_code=400)
+        return not_valid
+    if accounts.setup_code is None:
+        SETUP_LINK.unlink(missing_ok=True)  # someone has an account now, so it opens nothing
+    return JSONResponse(live.new_key(joined['name'], joined['project']))
+
+
+def given_name(typed, meant_for: str) -> str:
+    """What a newcomer asked to be called or, if they said nothing, what the lead called them."""
+    if typed is None:
+        return name_from(meant_for)
+    return typed.strip().lower() if isinstance(typed, str) else ''
+
+
+def agent_call(work, takes: str = ''):
+    """A call the program makes with its agent key: `work(member, project, body)` returns the reply. Who
+    and which project come from the key, never from the body. `takes` is the body it needs, if any."""
+
+    async def answer(request: Request) -> JSONResponse:
+        agent = live.agent_of(bearer(request.headers.get('authorization', '')))
+        if agent is None:
+            return refusal(401, 'that key is not valid')
+        if 'origin' in request.headers or (takes and not sent_as_json(request)):  # a web page, not an agent (see agent_claim)
+            return refusal(400, f'send {takes} as JSON' if takes else 'this call is not for a web page')
+        try:
+            reply = await work(*agent, await json_body(request) if takes else {})
+        except Refused as no:
+            return said_no(no)
+        return reply if isinstance(reply, JSONResponse) else JSONResponse(reply)
+
+    return answer
+
+
+class Commands(Say):
+    """The same things as commands of the program on the person's machine, which puts its own path in."""
+
+    def done(self, note: str) -> str:
+        return f'run: {{pingless}} done {note} "what was learned", or {{pingless}} drop {note} "why" if it is given up (the sentence can be left out)'
+
+    def offer(self, note: str, to: str) -> str:
+        return f'run: {{pingless}} offer {note} {to}'
+
+    def ask(self) -> str:
+        return 'run: {pingless} ask "one plain question"'
+
+    def answer(self, offer: str) -> str:
+        return f'run: {{pingless}} take {offer}, or {{pingless}} decline {offer}'
+
+
+SAY = Commands()
+DEED = '{"do": "done", "id": "..."}'
+WHAT, QUESTION = '{"what": "..."}', '{"question": "..."} or {"id": "..."}'
+AGENT_ASK_WAIT_S = 25  # shorter than any proxy's patience; the program then sends the id to go on waiting
+
+
+async def agent_brief(member: str, project: str, body: dict) -> dict:
+    """For the start of a session: what the lead wrote, and what this person has not heard yet."""
+    brief, news = render_brief(leads.brief(member, project)), render_news(work.news(member, project, again=True), SAY)
+    return {'project': project, 'text': '\n'.join([*brief, *([''] if brief and news else []), *news])}
+
+
+async def agent_check(member: str, project: str, body: dict) -> dict | JSONResponse:
+    """The automatic check: a coding agent describes what it is about to start, and the owner's
+    information agent brings it here."""
+    fields = text_fields(body, 'what')
+    if fields is None:
+        raise Refused(400, f'send {WHAT} as JSON')
+    found = await work.check(member, project, fields[0], hold=False)
+    if found.get('status') == 'slow_down':
+        return too_many({'error': 'too many checks; try again later', 'retry_after': found['retry_after']})
+    if 'status' in found:
+        raise Refused(400, 'that is not something to check')
+    answers = [answer_from(r) for r in found['results']]
+    return {'text': '\n'.join(render_check(project, answers, leads.brief(member, project), found.get('shared'), SAY))}
+
+
+async def agent_work(member: str, project: str, body: dict) -> dict:
+    """Close a note on the shared list, leave the work to someone, or answer an offer."""
+    return {'text': work.act(member, project, *(body.get(k) or '' for k in ('do', 'id', 'to', 'learned')))}
+
+
+async def agent_news(member: str, project: str, body: dict) -> dict:
+    """What this person has not heard yet, for the middle of a session."""
+    return {'text': '\n'.join(render_news(work.news(member, project), SAY, brief=leads.brief(member, project)))}
+
+
+async def agent_ask(member: str, project: str, body: dict) -> dict:
+    """One question to the main agent, as this person, under the same limits as over MCP. An answer that
+    is not ready in time is asked for again by its id."""
+    if text_fields(body, 'question'):
+        turn = await main_agent.ask(member, project, body['question'], AGENT_ASK_WAIT_S)
+    elif text_fields(body, 'id'):
+        if main_agent.turn(member, body['id'])['project'] != project:  # mine, but this key is for one project
+            raise Refused(404, 'no such question')
+        turn = await main_agent.wait(member, body['id'], AGENT_ASK_WAIT_S)
+    else:
+        raise Refused(400, f'send {QUESTION} as JSON')
+    answer = main_answer_from(turn)
+    return {'done': answer.done, 'id': answer.id, 'text': '\n'.join(render_main(answer)) if answer.done else ''}
+
+
 async def agent_line(websocket: WebSocket) -> None:
     agent = live.agent_of(bearer(websocket.headers.get('authorization', '')))
     if agent is None:
@@ -994,7 +1204,7 @@ def main_call(work, lead: bool = False):
             reply = work(me, request, body)
             return JSONResponse(await reply if asyncio.iscoroutine(reply) else reply)
         except Refused as no:
-            return too_many({'error': no.error, 'retry_after': 3600}) if no.status == 429 else refusal(no.status, no.error)
+            return said_no(no)
 
     return answer
 
@@ -1012,6 +1222,9 @@ async def main_key_put(me: str, request: Request, body: dict) -> dict:
 
 KEY_TRIES = Budget(5, 600)
 MAIN_ROUTES = [
+    Route('/api/board', main_call(lambda me, r, b: work.overview(me, r.query_params.get('project')))),
+    Route('/api/board/{project}/{id}', main_call(  # as careful as a change by the lead: from the page alone
+        lambda me, r, b: done(work.unlearn(me, r.path_params['project'], r.path_params['id'])), lead=True), methods=['DELETE']),
     Route('/api/main', main_call(lambda me, r, b: main_agent.overview(me, r.query_params.get('project')))),
     Route('/api/main/ask', main_call(
         lambda me, r, b: main_agent.start(me, b.get('project'), b.get('question'), b.get('thread'))), methods=['POST']),
@@ -1035,7 +1248,7 @@ MAIN_ROUTES = [
 
 # The MCP way in: any coding agent that speaks MCP can check and ask (mcp_door.py).
 # Its library answers only to this machine's own names unless told the public one.
-door = create_mcp(live, manager.projects_of, main_agent, transport_security=TransportSecuritySettings(
+door = create_mcp(live, manager.projects_of, main_agent, leads=leads, work=work, transport_security=TransportSecuritySettings(
     allowed_hosts=[PUBLIC_HOST, '127.0.0.1:*', 'localhost:*', '[::1]:*'],
     allowed_origins=[PUBLIC_URL, 'http://127.0.0.1:*', 'http://localhost:*', 'http://[::1]:*'],
 ) if PUBLIC_URL else None)
@@ -1080,12 +1293,20 @@ app = SecurityHeaders(Starlette(
         Route('/api/projects', project_new, methods=['POST']),
         Route('/api/projects/{project}/members/{name}', member_remove, methods=['DELETE']),
         Route('/api/invites', invite_new, methods=['POST']),
+        Route('/api/invites', invites_open, methods=['GET']),
+        Route('/api/invites/{project}/{id}', invite_cancel, methods=['DELETE']),
         Route('/api/tokens', tokens_list, methods=['GET']),
         Route('/api/tokens', token_new, methods=['POST']),
         Route('/api/tokens/{id}', token_drop, methods=['DELETE']),
         Route('/api/password', no_passwords if TAILSCALE else password_change, methods=['POST']),
         Route('/api/connect-code', connect_code, methods=['POST']),
         Route('/api/agent/claim', agent_claim, methods=['POST']),
+        Route('/api/agent/join', agent_join, methods=['POST']),
+        Route('/api/agent/brief', agent_call(agent_brief)),
+        Route('/api/agent/check', agent_call(agent_check, WHAT), methods=['POST']),
+        Route('/api/agent/news', agent_call(agent_news)),
+        Route('/api/agent/work', agent_call(agent_work, DEED), methods=['POST']),
+        Route('/api/agent/ask', agent_call(agent_ask, QUESTION), methods=['POST']),
         WebSocketRoute('/agent/ws', agent_line),
         Route('/api/ask', live_ask, methods=['POST']),
         Route('/api/check', live_check, methods=['POST']),

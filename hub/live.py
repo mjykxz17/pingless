@@ -561,11 +561,15 @@ class Live:
         entry = self._codes.pop(match[0]) if match else None  # pop: a code works once
         if entry is None or entry['expires'] <= time.monotonic():
             return None
-        member, project = entry['member'], entry['project']
+        return self.new_key(entry['member'], entry['project'])
+
+    def new_key(self, member: str, project) -> dict | None:
+        """The key one agent holds as (member, project). None if they are not on it. The caller has
+        settled who they are: by a connect code (claim), or by the invite they just joined with."""
         if not self.on_project(member, project):
             return None
         token = secrets.token_urlsafe(32)
-        # One key per person and project. Claiming again retires the old key and its
+        # One key per person and project. A new one retires the old key and its
         # line, which is how a lost or replaced machine is cut off.
         self._agents = {
             d: a for d, a in self._agents.items() if (a['member'], a['project']) != (member, project)
@@ -727,7 +731,9 @@ class Live:
             return slow_down(to, project, wait)  # not sent, not kept, not in history: a flood must cost nothing
         return await self._ask(asker, project, to, question, mode)
 
-    async def _ask(self, asker: str, project: str, to: str, question: str, mode: str, via: str = '') -> dict:
+    async def _ask(
+        self, asker: str, project: str, to: str, question: str, mode: str, via: str = '', hold: bool = True,
+    ) -> dict:
         """One question that has already been counted against the asker's budget."""
         mode = 'check' if mode == 'check' else 'ask'
         question = clean_question(question)
@@ -737,20 +743,24 @@ class Live:
             self._record(asker, result, mode, question or '', via=via)
             return result
 
+        loose = bool(via) or not hold  # may be answered for by what the agent said to a similar question
         key, ask_id = (to, project), secrets.token_urlsafe(9)
         line = self._lines.get(key)
         reply = await self._exchange(line, ask_id, asker, mode, question) if line else None
         held_back = 0  # what the hub dropped from the answer: for the owner's history, never for the asker
         if reply is not None:
             result, held_back = self._fresh(asker, key, question, reply)
-        elif (saved := self._saved_answer(to, project, question)) is not None and not (via and not saved['findings']):
-            # For the main agent an old "nothing" is no answer: it would read as "they looked, and nobody
-            # is doing this", of a folder that has moved on. The question waits for the agent instead.
+        elif (saved := self._saved_answer(to, project, question)) is not None and not (loose and not saved['findings']):
+            # For the main agent and the automatic check an old "nothing" is no answer: it would read
+            # as "they looked, and nobody is doing this", of a folder that has moved on.
             result, held_back = self._from_saved(saved)
-        elif via and (saved := self._similar_answer(to, project, question)) is not None:
-            # The main agent words a question anew each time, so the same words rarely come twice.
+        elif loose and (saved := self._similar_answer(to, project, question)) is not None:
+            # They word a question anew each time, so the same words rarely come twice.
             result, held_back = self._from_saved(saved)
             result['similar'] = True
+        elif not hold:
+            # Nobody will come back for the answer, so nothing is kept waiting for the agent.
+            result = {'status': 'away', 'to': to, 'project': project, 'findings': [], 'left_out': 0}
         else:
             result = self._hold(ask_id, asker, key, mode, question, via)
             if self._lines.get(key) is not line:
@@ -775,13 +785,16 @@ class Live:
         )
         return [None if isinstance(result, BaseException) else result for result in results]
 
-    async def check(self, asker: str, project: str, question: str) -> dict:
+    async def check(self, asker: str, project: str, question: str, hold: bool = True) -> dict:
         """Ask everyone else on the project at once: "is anyone already doing this?"
 
         Returns {'project', 'question', 'results': [<ask dict>, ...]}; if the asker is
         not on the project, the same with 'status': 'refused' and no results. Over the
         asker's budget (one question per teammate, and each teammate's own), the same with
         'status': 'slow_down' and 'retry_after': everyone is asked or nobody is.
+
+        Without `hold` (the automatic check) an agent that is away gives 'status': 'away', and
+        the question is not held for it.
         """
         asked = clean_question(question)
         allowed = asked is not None and self.on_project(asker, project)
@@ -791,7 +804,7 @@ class Live:
             return {'status': 'slow_down', **echo, 'retry_after': seconds(wait)}
         if not allowed:
             return {'status': 'refused', **echo}
-        results = await asyncio.gather(*(self._ask(asker, project, person, asked, 'check') for person in others))
+        results = await asyncio.gather(*(self._ask(asker, project, person, asked, 'check', hold=hold) for person in others))
         return {'project': project, 'question': asked, 'results': list(results)}
 
     def fetch(self, asker: str, ask_id: str) -> dict | None:

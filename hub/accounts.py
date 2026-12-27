@@ -1,7 +1,9 @@
 """Accounts: who a person is on the hub, and how they prove it.
 
 A person gets an account by opening an invite link and choosing a name and a
-password. After that they prove who they are in one of two ways:
+password, or by running the one command in an invite, which connects their folder and
+makes an account that has no password (`arrive`). After that they prove who they are
+in one of two ways:
 
     a session         what a browser holds after signing in with the password
     a personal token  what a tool holds ('hub_…'), made by its owner, good for 90 days
@@ -18,7 +20,7 @@ What is enforced here:
        standing "setup" code (new every start, kept only in memory here; hub.py
        puts the link in a file only its user can read) lets the first person in. After that only a project's manager can make a code, it joins
        that one project, works once, and lasts 3 days. A code whose maker is no
-       longer the project's manager stops working.
+       longer the project's manager stops working, and the manager can cancel one.
     2. A password is never kept, only a slow hash of it (scrypt). The slow part,
        hash_password and verify_password, touches nothing shared, so the hub can
        run it on another thread while everything else stays quick.
@@ -35,12 +37,14 @@ What is enforced here:
     5. Sessions, tokens and invites are kept only as SHA-256, so the files cannot
        give one back, and a presented value is compared with every one on file,
        so the time taken says nothing about a near miss.
+    6. A token may start projects and invite people only if it was made for that
+       (`manage`). Any other token, and every one made before there was a choice, may not.
 
 Kept in the state folder as plain JSON, each file readable by its owner only:
     accounts.json   name -> the password's hash (or their Tailscale login) and when the account was made
     sessions.json   sha256(session value) -> whose, when it started, when last used
-    tokens.json     sha256(token) -> whose, its label, when made, last used, when it ends
-    invites.json    sha256(code) -> which project, who made it, when it ends
+    tokens.json     sha256(token) -> whose, its label, whether it may manage, when made, last used, when it ends
+    invites.json    sha256(code) -> which project, who made it, who it is meant for, when it ends
     projects.json   the hub's projects: id -> manager and members
 
 A file that is missing is an empty one. A file that is there and cannot be read
@@ -102,6 +106,7 @@ SALT_BYTES, KEY_BYTES = 16, 32
 MAX_STORED_CHARS = 300  # a hash string as written here is under 100
 
 DAY_S = 24 * 60 * 60
+INVITE_PREFIX = 'join_'  # so it never starts with '-', and can be told from an agent's connect code (live.py)
 INVITE_TTL_S = 3 * DAY_S
 MAX_INVITES_PER_PROJECT = 20  # open ones; every unused code is one more right answer for someone guessing
 MAX_PROJECTS_MANAGED = 20
@@ -226,6 +231,16 @@ def read(path: Path, what: str) -> dict[str, dict]:
                 entry['login'] = kept.get('login', '')  # their Tailscale login, for an account made that way
                 if not isinstance(entry['login'], str):
                     raise TypeError
+            if what == 'tokens':
+                entry['manage'] = kept.get('manage', False)  # older files do not say, and those tokens may not
+                if not isinstance(entry['manage'], bool):
+                    raise TypeError
+            if what == 'invites':
+                # Older files have neither. The id made up here is the same at every start, and
+                # is not a piece of the code's hash.
+                entry['id'], entry['for'] = kept.get('id', digest(key)[:8]), kept.get('for', '')
+                if not isinstance(entry['id'], str) or not isinstance(entry['for'], str):
+                    raise TypeError
             entries[key] = entry
         return entries
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -349,7 +364,8 @@ def dummy_hash() -> str:
 
 
 def clean_label(label) -> str:
-    """A token's label made fit to keep and show: one line of visible characters, at most 60."""
+    """A token's label, or who an invite is for, made fit to keep and show: one line of visible
+    characters, at most 60."""
     if not isinstance(label, str):
         return ''
     # A line break or tab becomes a space, so words do not run together; what cannot be seen at all goes.
@@ -444,8 +460,8 @@ class Accounts:
         self._files = {stem: folder / f'{stem}.json' for stem in OWN_FILES}
         self._accounts = read(self._files['accounts'], 'accounts')  # name -> {password, created}
         self._sessions = read(self._files['sessions'], 'sessions')  # sha256(value) -> {name, started, used}
-        self._tokens = read(self._files['tokens'], 'tokens')  # sha256(token) -> {id, name, label, created, ...}
-        self._invites = read(self._files['invites'], 'invites')  # sha256(code) -> {project, by, made, expires}
+        self._tokens = read(self._files['tokens'], 'tokens')  # sha256(token) -> {id, name, label, manage, created, ...}
+        self._invites = read(self._files['invites'], 'invites')  # sha256(code) -> {id, project, by, for, made, expires}
         # Once projects.json exists it is the truth about the projects in it: what the hub was
         # started with (the demo file) is from before anyone was invited or removed.
         projects.update(read_projects(self._files['projects']))
@@ -477,6 +493,8 @@ class Accounts:
                 **{name: None if entry[name] is None else moment(entry[name]) for name in times},
                 **({'known': entry.get('known', [])} if what == 'accounts' else {}),
                 **({'login': entry['login']} if entry.get('login') else {}),
+                **({'manage': entry['manage']} if what == 'tokens' else {}),
+                **({'id': entry['id'], 'for': entry['for']} if what == 'invites' else {}),
             }
             for key, entry in entries.items()
         })
@@ -518,7 +536,7 @@ class Accounts:
         # Whoever made it must still be the project's manager: a code is that person's say-so.
         if self._manager(invite['project']) != invite['by']:
             return None
-        return key, {'kind': 'project', 'project': invite['project'], 'by': invite['by']}
+        return key, {'kind': 'project', 'project': invite['project'], 'by': invite['by'], 'for': invite['for']}
 
     def has(self, name) -> bool:
         """True for an account. A demo member is on the hub but has no account."""
@@ -526,13 +544,16 @@ class Accounts:
 
     @locked
     def look(self, code) -> dict | None:
-        """What a code is for, without using it up. None for unknown, used and expired alike."""
+        """What a code is for, without using it up. None for unknown, used and expired alike. `for`, on an
+        invite, is the lead's own note of who it is meant for: not for the person holding the code."""
         spot = self._spot(code)
         return None if spot is None else spot[1]
 
     @locked
-    def invite(self, by, project) -> str | None:
-        """A new code that lets one person join `project`. Only its manager can make one."""
+    def invite(self, by, project, whom='') -> dict | None:
+        """A new code that lets one person join `project`. Only its manager can make one. `whom` is
+        a note of who it is meant for, so the manager can tell their open invites apart: whoever
+        holds the code can use it. The code is in what this returns and nowhere else."""
         if not isinstance(by, str) or self._manager(project) != by:
             return None
         now = self._now()
@@ -544,28 +565,92 @@ class Accounts:
         open_ones = [key for key, kept in self._invites.items() if kept['project'] == project]
         for key in open_ones[: max(0, len(open_ones) + 1 - MAX_INVITES_PER_PROJECT)]:
             del self._invites[key]  # kept oldest first, so the oldest go
-        code = secrets.token_urlsafe(24)
-        self._invites[digest(code)] = {'project': project, 'by': by, 'made': now, 'expires': now + INVITE_TTL_S}
+        taken = {kept['id'] for kept in self._invites.values()}
+        while (invite_id := secrets.token_hex(4)) in taken:
+            pass
+        code = INVITE_PREFIX + secrets.token_urlsafe(24)
+        entry = {
+            'id': invite_id, 'project': project, 'by': by, 'for': clean_label(whom),
+            'made': now, 'expires': now + INVITE_TTL_S,
+        }
+        self._invites[digest(code)] = entry
         self._save('invites')
-        return code
+        return {'code': code, 'id': invite_id, 'for': entry['for'], 'expires': moment(entry['expires'])}
+
+    def _open_invites(self, by, project) -> dict[str, dict] | None:
+        """The project's invites that would work now, oldest first, or None unless `by` manages it."""
+        if not isinstance(by, str) or self._manager(project) != by:
+            return None
+        now = self._now()
+        return {
+            key: kept for key, kept in self._invites.items()
+            if kept['project'] == project and kept['by'] == by and now < kept['expires']
+        }
+
+    @locked
+    def open_invites(self, by, project) -> list[dict] | None:
+        """What a project's manager sees of its unused invites, newest first. Never a code or its hash."""
+        mine = self._open_invites(by, project)
+        if mine is None:
+            return None
+        return [
+            {'id': kept['id'], 'for': kept['for'], 'made': moment(kept['made']), 'expires': moment(kept['expires'])}
+            for kept in sorted(reversed(mine.values()), key=lambda kept: kept['made'], reverse=True)
+        ]
+
+    @locked
+    def cancel_invite(self, by, project, invite_id) -> bool:
+        """The manager takes back an unused invite: its code stops working. False for any id that is
+        not one of this project's open invites."""
+        if not isinstance(invite_id, str):
+            return False
+        gone = [key for key, kept in (self._open_invites(by, project) or {}).items() if kept['id'] == invite_id]
+        for key in gone:
+            del self._invites[key]
+        if gone:
+            self._save('invites')
+        return bool(gone)
 
     @locked
     def join(self, code, name, password_hash) -> dict:
         """Make an account with a setup or project code. The code is used up only if it worked,
         so a taken name or a typo does not cost the newcomer their invitation."""
         spot = self._spot(code)
-        if spot is None:
-            return no('code')
-        if not self._free(name):
-            return no('name')
-        # Someone on the hub, or a name a project still lists: a newcomer who took a listed name
-        # would step into that place on the project, the manager's included.
-        if name in self._people or any(self._on(name, project) for project in self._projects):
-            return no('taken')
+        if problem := self._newcomer_problem(spot, name):
+            return no(problem)
         # Not one of the documented answers, and never seen through hub.py, which passes what
         # hash_password returned. It is here so that nothing unverifiable is ever written down.
         if unpack(password_hash) is None:
             return no('password')
+        return self._let_in(spot, name, password_hash)
+
+    @locked
+    def arrive(self, code, name) -> dict:
+        """Make an account with a project code and no password, for someone who joins by running a
+        command: what they hold afterwards is their agent's key. No password opens such an account
+        (see signin_begin). The setup code does not work here: it lets in the hub's first person,
+        who needs a password to come back with."""
+        spot = self._spot(code)
+        if spot is not None and spot[0] is None:
+            spot = None
+        if problem := self._newcomer_problem(spot, name):
+            return no(problem)
+        return self._let_in(spot, name, '')
+
+    def _newcomer_problem(self, spot, name) -> str | None:
+        """Why this code (as _spot found it) and name do not make an account, or None if they do."""
+        if spot is None:
+            return 'code'
+        if not self._free(name):
+            return 'name'
+        # Someone on the hub, or a name a project still lists: a newcomer who took a listed name
+        # would step into that place on the project, the manager's included.
+        if name in self._people or any(self._on(name, project) for project in self._projects):
+            return 'taken'
+        return None
+
+    def _let_in(self, spot: tuple[str | None, dict], name: str, password_hash: str) -> dict:
+        """The account itself, on the code's project, and the code used up."""
         key, what = spot
         # Nothing kept under this name can pass to a new person: if the name was on the hub
         # before and was taken off it, its old sessions and tokens may still be on file.
@@ -641,7 +726,7 @@ class Accounts:
 
     @locked
     def remove_member(self, by, project, name) -> bool:
-        """The manager takes a member off a project. A manager cannot remove themselves:
+        """The manager takes a member off a project, which also ends its open invites. A manager cannot remove themselves:
         the project would be left with nobody who can invite or remove."""
         if not isinstance(by, str) or not isinstance(name, str) or self._manager(project) != by or name == by:
             return False
@@ -650,12 +735,12 @@ class Accounts:
             return False
         members[:] = [member for member in members if member != name]  # in place: the list is shared too
         self._save('projects')
-        # Only the manager's invites to this project stay open. Any other is from someone who
-        # managed it once; it no longer works, and this is a good moment to stop keeping it.
-        stale = [key for key, kept in self._invites.items() if kept['project'] == project and kept['by'] != by]
-        for key in stale:
+        # Every open invite to this project ends too: one of them may have been sent to this person, who
+        # could come back with it. Who an invite is for is only a note, so it cannot be told which.
+        open_ones = [key for key, kept in self._invites.items() if kept['project'] == project]
+        for key in open_ones:
             del self._invites[key]
-        if stale:
+        if open_ones:
             self._save('invites')
         return True
 
@@ -803,9 +888,10 @@ class Accounts:
         return {key: entry for key, entry in self._tokens.items() if now < entry['expires']}
 
     @locked
-    def new_token(self, name, label) -> dict | None:
+    def new_token(self, name, label, manage=False) -> dict | None:
         """A personal token for a tool. The token itself is in what this returns and nowhere
-        else: only its hash is kept, so it cannot be shown a second time."""
+        else: only its hash is kept, so it cannot be shown a second time. With `manage` the tool
+        may also start projects and invite people as this person; anything but True is no."""
         if not self._known(name):
             return None
         now = self._now()
@@ -817,13 +903,13 @@ class Accounts:
             pass
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         entry = {
-            'id': token_id, 'name': name, 'label': clean_label(label),
+            'id': token_id, 'name': name, 'label': clean_label(label), 'manage': manage is True,
             'created': now, 'last_used': None, 'expires': now + TOKEN_TTL_S,
         }
         self._tokens[digest(token)] = entry
         self._save('tokens')
         return {
-            'id': token_id, 'token': token, 'label': entry['label'],
+            'id': token_id, 'token': token, 'label': entry['label'], 'manage': entry['manage'],
             'created': moment(now), 'expires': moment(entry['expires']),
         }
 
@@ -835,7 +921,8 @@ class Accounts:
         mine = [entry for entry in self._live_tokens(self._now()).values() if entry['name'] == name]
         return [
             {
-                'id': entry['id'], 'label': entry['label'], 'created': moment(entry['created']),
+                'id': entry['id'], 'label': entry['label'], 'manage': entry['manage'],
+                'created': moment(entry['created']),
                 'last_used': None if entry['last_used'] is None else moment(entry['last_used']),
                 'expires': moment(entry['expires']),
             }
@@ -855,9 +942,9 @@ class Accounts:
         return bool(gone)
 
     @locked
-    def token_owner(self, token) -> str | None:
-        """Whose token this is, or None. One past its time, or of someone no longer on the hub,
-        is removed here, on being found."""
+    def token_info(self, token) -> dict | None:
+        """{'name': whose token this is, 'manage': whether it may manage}, or None. One past its
+        time, or of someone no longer on the hub, is removed here, on being found."""
         key = find(self._tokens, token)
         if key is None:
             return None
@@ -869,4 +956,9 @@ class Accounts:
         entry['last_used'] = now
         if now - entry['noted'] >= NOTE_EVERY_S:
             self._save('tokens')
-        return entry['name']
+        return {'name': entry['name'], 'manage': entry['manage']}
+
+    def token_owner(self, token) -> str | None:
+        """Whose token this is, or None. See token_info."""
+        info = self.token_info(token)
+        return None if info is None else info['name']

@@ -26,7 +26,7 @@ import httpx
 import websockets.sync.client
 
 sys.path.insert(0, str(Path(__file__).parent))
-from main_agent import MODELS, MainAgent, coverage, most_it_can_cost, unquoted  # noqa: E402
+from main_agent import MainAgent, coverage, most_it_can_cost, unquoted  # noqa: E402
 from mcp_door import main_answer_from  # noqa: E402
 from test_signin import GOOD, PUBLIC, Browser, Running, code_of, exits_with, tool  # noqa: E402
 from vault import Ledger, Vault, master_key  # noqa: E402
@@ -49,8 +49,13 @@ def check(name: str, ok, detail='') -> None:
 # ------------------------------------------------------------ the stand-ins
 
 
+def step_of(body: dict) -> str:
+    form = body['output_config']['format']['schema']['properties']
+    return 'choose' if 'asks' in form else 'judge' if 'related' in form else 'write'
+
+
 class Provider:
-    """Anthropic, as far as the hub can tell. `choose` and `write` are what the two calls return:
+    """Anthropic, as far as the hub can tell. `choose`, `write` and `judge` are what each call returns:
     a dict (the model's reply), an int (an HTTP error), a float (seconds of silence first), or a function."""
 
     def __init__(self) -> None:
@@ -86,13 +91,13 @@ class Provider:
                 with outer.lock:
                     outer.sent.append(body)
                     outer.keys.append(self.key())
-                step = 'choose' if 'asks' in body['output_config']['format']['schema']['properties'] else 'write'
+                step = step_of(body)
                 want = getattr(outer, step)
                 if callable(want):
                     want = want(json.loads(body['messages'][0]['content']))
                 if isinstance(want, float):
                     time.sleep(want)
-                    want = {'asks': []} if step == 'choose' else {'answered': False, 'text': '', 'cites': []}
+                    want = {'choose': {'asks': []}, 'judge': {'related': []}}.get(step, {'answered': False, 'text': '', 'cites': []})
                 if outer.raw is not None:
                     raw = outer.raw.encode()
                     self.send_response(200)
@@ -121,6 +126,7 @@ class Provider:
         self.stop, self.raw = 'end_turn', None
         self.choose = lambda seen: {'asks': [{'person': p, 'question': seen['question']} for p in seen['teammates']]}
         self.write = lambda seen: {'answered': True, 'text': 'Ben did this last week.', 'cites': [seen['sources'][-1]['n']]}
+        self.judge = {'related': []}
         with self.lock:
             self.sent.clear()
             self.keys.clear()
@@ -130,7 +136,7 @@ class Provider:
         with self.lock:
             return [
                 json.loads(b['messages'][0]['content']) for b in self.sent
-                if ('asks' in b['output_config']['format']['schema']['properties']) == (step == 'choose')
+                if step_of(b) == step
             ]
 
 
@@ -360,7 +366,7 @@ def whole(provider: Provider) -> None:
         gone = finish(ana, ana.post('/api/main/ask', {'project': 'solo', 'question': 'And now?'}).json())
         check('alone, with my own agent away: it is not asked', gone['people'] == [] and 'not connected' in gone['answer']['text'], gone)
         nobody = ask(ana, 'Has anyone tried rate limiting?')
-        check('nothing came back: the note still says there is no key', 'no model key' in nobody['note'] and 'came back' not in nobody['note'], nobody['note'])
+        check('nothing came back: the note still says there is no key', 'has not added an Anthropic key' in nobody['note'] and 'came back' not in nobody['note'], nobody['note'])
         check('no agent connected: the answer says it cannot tell, not that nobody has', nobody['answer']['kind'] == 'nothing'
               and 'cannot tell' in nobody['answer']['text'] and 'Could not reach' in nobody['coverage'], nobody)
         ben_agent = worker_for(hub, ben, [file_line('Rate limiting for imports is done in the gateway.'), commit('Add rate limiting')])
@@ -372,7 +378,7 @@ def whole(provider: Provider) -> None:
         check('late: the written answer is not changed', late['answer'] == nobody['answer'])
         raw = ask(ana, 'Who works on imports and rate limiting?')
         check('no key: everyone is asked, the findings are the answer, and the note says why', raw['answer']['kind'] == 'findings'
-              and 'no model key' in raw['note'] and len(raw['sources']) == 2 and not provider.sent, raw)
+              and 'has not added an Anthropic key' in raw['note'] and len(raw['sources']) == 2 and not provider.sent, raw)
 
         # ------------------------------------------------ the key
         check('key: a member cannot set it', ben.call('PUT', '/api/main/key', {'project': P, 'key': KEY}).status_code == 403)
@@ -609,7 +615,9 @@ def whole(provider: Provider) -> None:
         text = reply['content'][0]['text']
         check('mcp: the answer comes inside a marked quote, with the coverage outside it', 'Chloe has it.' in text and re.search(r'<<<quote:([0-9a-f]{8})\n\| Chloe has it\.\nquote:\1>>>', text)
               and 'Could not reach the agent of ben' in text.split('<<<')[0], text)
-        call['params'] = {'name': 'main_agent_answer', 'arguments': {'id': reply['structuredContent']['id']}}
+        check('mcp: no bare copy of it beside the quotes', 'structuredContent' not in reply, reply)
+        last = ana.get(f'/api/main/turns?project={P}').json()['turns'][-1]['id']
+        call['params'] = {'name': 'main_agent_answer', 'arguments': {'id': last}}
         check('mcp: the same answer by its id', 'Chloe has it.' in tool(hub, token, 'POST', '/mcp', call).text)
         bens = ben.post('/api/tokens', {'label': 't'}).json()['token']
         check('mcp: not for someone else', 'no such question' in tool(hub, bens, 'POST', '/mcp', call).text)

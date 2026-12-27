@@ -39,7 +39,7 @@ from pathlib import Path
 
 import anthropic
 
-from live import MAX_QUESTION_CHARS, Live, clean_question, clip, load_or_set_aside, now, seconds, store
+from live import MAX_QUESTION_CHARS, Live, clean_question, clip, load_or_set_aside, now, store
 from rules import find_secret, plain
 from vault import Ledger, Vault
 
@@ -121,7 +121,7 @@ WRITE_SCHEMA = {
 # Why there is no written answer, in the hub's words. What the provider said is never passed on:
 # an error can quote the request it is about.
 NOTES = {
-    'no_key': 'The main agent has no model key yet.',
+    'no_key': 'The lead has not added an Anthropic key yet, so no answer was written.',
     'cap': "Today's spending limit leaves no room for a written answer.",
     'share': "You have used your share of today's spending limit, so there is no written answer.",
     'ledger': 'The hub cannot read its record of what was spent, so it calls no model. Whoever runs the hub has to repair it.',
@@ -337,6 +337,15 @@ class Refused(Exception):
         self.status, self.error = status, error
 
 
+def clean_brief(goal, not_doing) -> tuple[str, str]:
+    """The two parts of a brief as they are kept. On its own, so that a new project's brief can be
+    checked before the project is made (leads.py)."""
+    goal, not_doing = clean_prose(goal, MAX_BRIEF_CHARS), clean_prose(not_doing, MAX_BRIEF_CHARS)
+    if goal is None or not_doing is None:
+        raise Refused(400, f'Each part is text of at most {MAX_BRIEF_CHARS} characters, with no password or key in it.')
+    return goal, not_doing
+
+
 NOT_YOURS = 'you are not on a project with that name'  # the same words for a project that does not exist
 
 
@@ -421,9 +430,7 @@ class MainAgent:
 
     def set_brief(self, me: str, project, goal, not_doing) -> None:
         self._lead(me, project)
-        goal, not_doing = clean_prose(goal, MAX_BRIEF_CHARS), clean_prose(not_doing, MAX_BRIEF_CHARS)
-        if goal is None or not_doing is None:
-            raise Refused(400, f'Each part is text of at most {MAX_BRIEF_CHARS} characters, with no password or key in it.')
+        goal, not_doing = clean_brief(goal, not_doing)
         self._change(project, goal=goal, not_doing=not_doing, on=now()[:10])
 
     def add_decision(self, me: str, project, text) -> str:
@@ -509,10 +516,14 @@ class MainAgent:
 
     async def ask(self, me: str, project, question, within: float) -> dict:
         """The same for a caller that waits (the MCP door). Past `within` seconds it gets the turn as it stands."""
-        turn = self.start(me, project, question)
+        return await self.wait(me, self.start(me, project, question)['id'], within)
+
+    async def wait(self, me: str, turn_id: str, within: float) -> dict:
+        """One of my turns, once it is done or `within` seconds have passed."""
+        turn = self.turn(me, turn_id)  # mine, before anything is waited for
         if task := self._working.get(turn['id']):
             await asyncio.wait([task], timeout=within)
-        return self.turn(me, turn['id'])
+        return self.turn(me, turn_id)
 
     def turns(self, me: str, project) -> list[dict]:
         self._member(me, project)
@@ -618,6 +629,15 @@ class MainAgent:
             raise ModelTrouble('unusable', billed=True)
         return reply.data
 
+    async def fill_in(self, who: str, project: str, system: str, message: str, schema: dict, limits: dict) -> dict | None:
+        """One call that fills in a form, for the check before work starts (work.py), inside the same daily
+        limit and shares as every question. None if it could not be made or used: the check does without."""
+        self._member(who, project)
+        try:
+            return await self._call(project, who, self._brief(project), system, message, schema, limits)
+        except ModelTrouble:
+            return None
+
     async def _choose(self, turn: dict, team: list[str], brief: dict) -> tuple[list[tuple[str, str]], str]:
         """Who to ask, and what: [(person, question)], and why no model chose, or ''."""
         # The brief is the lead's own words and the questions are the asker's own. Nothing from
@@ -669,8 +689,11 @@ class MainAgent:
         found = [s for s in turn['sources'] if 'as_of' in s]
         reached = [p['name'] for p in turn['people'] if p['outcome'] in ('found', 'nothing', 'saved')]
         silent = [p['name'] for p in turn['people'] if p['outcome'] in ('waiting', 'failed')]
+        asked = names(['your own agent' if name == turn['asker'] else name for name in reached]) if reached else ''
         nothing = (
-            f'I asked {names(reached)} and found nothing on this.' if reached
+            f'I found nothing on this from {asked}. I could not reach {names(silent)}, so this is not a no. Ask again later.'
+            if reached and silent
+            else f'I asked {asked} and found nothing on this.' if reached
             else 'I could not reach anyone who might know, so I cannot tell yet.' if silent
             else 'I asked nobody, because the project brief looked like enough, and then could not write an answer. '
                  'Read the brief, or ask again and name who might know.' if turn['people']

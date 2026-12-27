@@ -216,7 +216,7 @@ def public_mode() -> None:
         check('cookie: another site cannot sign me out', signout_elsewhere.status_code == 403 and ana.get('/api/me').status_code == 200)
 
         # ---------------------------------------------------------------- projects and invites
-        check('project: a bad name is refused', ana.post('/api/projects', {'id': 'Apollo 11'}).status_code == 400
+        check('project: a bad name is refused', ana.post('/api/projects', {'id': 'Apollo/11'}).status_code == 400
               and ana.post('/api/projects', {'id': 'pm'}).status_code == 400)
         created = ana.post('/api/projects', {'id': 'apollo'})
         check('project: I create one and manage it', created.status_code == 200 and ana.get('/api/me').json()['projects']
@@ -315,7 +315,7 @@ def public_mode() -> None:
         check('token: made on the page, shown once, starts with hub_', token.startswith('hub_') and len(token) > 40, made.text)
         listed = ana.get('/api/tokens')
         check('token: the list has the label and never the token', listed.status_code == 200 and listed.json()[0]['label'] == 'Claude Code on my laptop'
-              and token not in listed.text and set(listed.json()[0]) == {'id', 'label', 'created', 'last_used', 'expires'}, listed.text)
+              and token not in listed.text and set(listed.json()[0]) == {'id', 'label', 'manage', 'created', 'last_used', 'expires'}, listed.text)
         check('token: opens the data calls as me', tool(hub, token, 'GET', '/api/me').json().get('name') == 'ana'
               and tool(hub, token, 'GET', '/api/history').status_code == 200)
         mcp = tool(hub, token, 'POST', '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'my_projects', 'arguments': {}}})
@@ -481,6 +481,39 @@ def installing() -> None:
         folder.cleanup()
 
 
+def pasting() -> None:
+    """The script run for real in a home folder of its own, with a stand-in for curl and for the program."""
+    with tempfile.TemporaryDirectory(prefix='hub-signin-') as folder:
+        root = Path(folder).resolve()
+        home, work, stubs = root / 'home', root / 'work', root / 'stubs'
+        for made in (home, work, stubs):
+            made.mkdir()
+        program = '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/said.txt"\n'
+        (root / 'program').write_text(program)
+        (stubs / 'curl').write_text(f'#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && cp "{root}/program" "$2"; shift; done\n')
+        (stubs / 'uname').write_text('#!/bin/sh\necho Darwin\n')
+        for stub in stubs.iterdir():
+            stub.chmod(0o755)
+        text = (HERE / 'install.sh').read_text().replace('@HUB@', PUBLIC).replace('@SHA@', hashlib.sha256(program.encode()).hexdigest())
+
+        def paste(script: str, *words: str) -> subprocess.CompletedProcess:
+            (home / 'said.txt').unlink(missing_ok=True)
+            return subprocess.run(['sh', '-s', *words], input=script, text=True, capture_output=True, cwd=work, timeout=60,
+                                  env={'HOME': str(home), 'PATH': f'{stubs}:/usr/bin:/bin'})
+
+        wanted = ['connect', 'join_made-up', '--hub', PUBLIC, '--folder', str(work), '--stay']
+        for form in (('--', 'join_made-up'), ('join_made-up',)):
+            run = paste(text, *form)
+            said = (home / 'said.txt').read_text().splitlines() if (home / 'said.txt').exists() else run.stderr
+            check(f'install: "sh -s {" ".join(form)}" connects this folder with that code', run.returncode == 0 and said == wanted, said)
+        installed = home / '.local/bin'
+        check('install: one program is left behind, and nothing else', [p.name for p in installed.iterdir()] == ['pingless'])
+        (installed / 'pingless').write_text('the one from before')
+        run = paste(text.replace("SHA='", "SHA='0"), '--', 'join_made-up')
+        check('install: a damaged download is not installed and not run', run.returncode == 1 and 'damaged' in run.stderr and not (home / 'said.txt').exists()
+              and [p.read_text() for p in installed.iterdir()] == ['the one from before'], run.stderr)
+
+
 def tailscale_mode() -> None:
     """HUB_SIGNIN=tailscale. The headers here are what `tailscale serve` puts on a request."""
     folder = tempfile.TemporaryDirectory(prefix='hub-signin-')
@@ -576,7 +609,7 @@ def demo_mode() -> None:
 
 
 if __name__ == '__main__':
-    for part in (refusals, pages_say_where_they_are, public_mode, installing, tailscale_mode, demo_mode):
+    for part in (refusals, pages_say_where_they_are, public_mode, installing, pasting, tailscale_mode, demo_mode):
         try:
             part()
         except Exception as error:  # noqa: BLE001  a crash is a failed run, and should say where

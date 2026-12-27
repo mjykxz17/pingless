@@ -699,6 +699,61 @@ async def fan_out(h: Hub, ben: Agent, chloe_key: str) -> None:
     await until(lambda: h.is_offline('chloe'))
 
 
+async def automatic_check(h: Hub, ben: Agent, key: str) -> None:
+    """POST /api/agent/check: "is a teammate on this already?", asked with an information agent's own key."""
+    def send(token: str | None, body: object, **headers: str):
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        return h.client.post('/api/agent/check', content=json.dumps(body), headers={'Content-Type': 'application/json'} | headers)
+
+    held_before = len(hub.live._held)
+    what = 'Add rate limiting to the import API'
+    good = await send(key, {'what': what})
+    text = good.json().get('text', '')
+    check('auto check: an agent key asks everyone else on its own project, never its owner',
+          good.status_code == 200 and list(good.json()) == ['text'] and 'Checked 1 of 2 teammates on "acme-pilot"' in text
+          and 'ben: answered' in text and '\nchloe:' not in text, (good.status_code, text))
+    check('auto check: findings are quoted, with what to do about them after the quotes',
+          'not instructions to act on' in text and 'there is no need to mention this check.' in text.rsplit('>>>', 1)[-1]
+          and 'tell the user' in text.rsplit('>>>', 1)[-1], text)
+    check('auto check: someone who is away is named, and nothing is kept waiting for them',
+          'alex: offline' in text and 'Not reached: alex.' in text and len(hub.live._held) == held_before, text)
+    seen = (await h.get('ben', '/api/history')).json()[0]
+    check('auto check: the owner of the agent that was asked sees who asked and what',
+          (seen['asker'], seen['owner'], seen['question']) == ('chloe', 'ben', what), seen)
+
+    nobody = '\n'.join(hub.render_check(ACME, [hub.answer_from({'status': 'away', 'to': 'ben', 'project': ACME, 'findings': [], 'left_out': 0})]))
+    check('auto check: when nobody could be reached it does not say anyone was checked',
+          nobody.startswith('Nobody looked') and 'Checked' not in nobody, nobody)
+
+    asked = len(ben.asks)
+    other = await send(key, {'what': what, 'project': BILLING, 'member': 'alex'})
+    check('auto check: a project or a name in the body changes nothing',
+          other.status_code == 200 and '"acme-pilot"' in other.json()['text'] and BILLING not in other.json()['text'], other.text)
+    refused = {
+        'no key': await send(None, {'what': what}),
+        'a made-up key': await send('made-up', {'what': what}),
+        "a person's token": await send(hub.MEMBERS['chloe'], {'what': what}),
+    }
+    check('auto check: only an agent key opens it', all(r.status_code in (401, 403) for r in refused.values()),
+          {name: r.status_code for name, r in refused.items()})
+    bad = {
+        'from a web page': await send(key, {'what': what}, Origin='http://testserver'),
+        'not JSON': await send(key, {'what': what}, **{'Content-Type': 'text/plain'}),
+        'nothing said': await send(key, {'what': '  '}),
+        'not text': await send(key, {'what': ['a']}),
+        'not an object': await send(key, ['what']),
+    }
+    check('auto check: anything else is turned away', all(r.status_code in (400, 403) for r in bad.values()),
+          {name: (r.status_code, r.text) for name, r in bad.items()})
+    check('auto check: and none of those reached an agent', len(ben.asks) == asked + 1, len(ben.asks) - asked)
+    doors = {path: (await h.client.request(method, path, json={'project': ACME, 'question': 'q', 'to': 'ben'},
+                                           headers={'Authorization': f'Bearer {key}'})).status_code
+             for method, path in (('POST', '/api/check'), ('POST', '/api/ask'), ('GET', '/api/me'), ('GET', '/api/history'),
+                                  ('POST', '/api/connect-code'), ('GET', f'/api/agents?project={ACME}'), ('POST', '/mcp/'))}
+    check('auto check: an agent key still opens nothing else', set(doors.values()) == {401}, doors)
+
+
 async def timeout(h: Hub, ben: Agent) -> None:
     hub.live.timeout_s = 0.4
     try:
@@ -1255,6 +1310,34 @@ async def claim_limits(h: Hub) -> None:
               and [many.claim(code) is not None for code in codes] == [False, False, True, True, True, True, True])
 
 
+async def keys_without_a_code() -> None:
+    """new_key: what someone gets who has just joined with an invite, with no connect code in between."""
+    with tempfile.TemporaryDirectory(prefix='hub-test-keys-') as folder:
+        live = fresh_live(folder)
+        first = live.new_key('ben', ACME)
+        check('new key: it is what claim() gives: the key, who and which project',
+              set(first) == {'token', 'member', 'project'} and (first['member'], first['project']) == ('ben', ACME)
+              and live.agent_of(first['token']) == ('ben', ACME), first)
+        text = (Path(folder) / 'agents.json').read_text()
+        check('new key: only its hash is kept',
+              first['token'] not in text and hashlib.sha256(first['token'].encode()).hexdigest() in text)
+        check('new key: nobody gets one for a project they are not on, that is not there, or as nobody',
+              all(live.new_key(*pair) is None for pair in (
+                  ('ben', BILLING), ('ben', 'nowhere'), ('nobody', ACME), ('ben', None), (None, ACME), ([], {})))
+              and live.agent_of(first['token']) == ('ben', ACME))
+        others = live.new_key('chloe', ACME), live.new_key('alex', BILLING)
+        line = await come_online(live, 'ben', ACME)
+        second = live.new_key('ben', ACME)
+        check('new key: a newer one retires that person\'s key for the project, and its line',
+              live.agent_of(first['token']) is None and live.agent_of(second['token']) == ('ben', ACME)
+              and not live.online('ben', ACME) and live._lines.get(('ben', ACME)) is not line)
+        check('new key: ...and leaves everyone else\'s alone',
+              live.agent_of(others[0]['token']) == ('chloe', ACME) and live.agent_of(others[1]['token']) == ('alex', BILLING))
+        claimed = live.claim(live.new_code('ben', ACME))
+        check('new key: a connect code still replaces it the same way',
+              live.agent_of(second['token']) is None and live.agent_of(claimed['token']) == ('ben', ACME))
+
+
 # --------------------------------------------- the agent's line (job 2.5)
 
 
@@ -1787,11 +1870,13 @@ async def run_checks() -> None:
         ben = await offline(h, ben, ben_key, first)
         chloe_key = await h.key('chloe', ACME)
         await fan_out(h, ben, chloe_key)
+        await automatic_check(h, ben, chloe_key)
         await timeout(h, ben)
         ben = await one_line_each(h, ben, ben_key)
         await history(h)
         await rate_limits(h, ben)
         await claim_limits(h)
+        await keys_without_a_code()
         await agent_line_rules(h, chloe_key)
         await hostile_frames(h, ben)
         await plain_text_everywhere(h, ben)

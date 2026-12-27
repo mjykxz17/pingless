@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 340" role="img" aria-labelledby="t d">
+<title id="t">What was learned reaches the next person</title>
+<desc id="d">Ben runs a survey and leaves one line: ask in person, nobody answered the emails. Months later Chloe plans a survey, and her agent hands her that line before she starts.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#e5ecea}
+.h{font-size:36px;font-weight:700} .n{font-size:26px;fill:#9baba7} .b{font-size:25px;font-weight:600} .y{fill:#0b1f1b} .m{fill:#231903}
+</style>
+<rect width="800" height="340" rx="20" fill="#111716"/>
+<g><rect x="36" y="40" width="294" height="48" rx="12" fill="#d9a441"/><text class="b m" x="52" y="73">Ben runs a survey</text></g>
+<path d="M306 88V122" stroke="#d9a441" stroke-width="4"/>
+<g><rect x="196" y="122" width="408" height="96" rx="12" fill="#19211f" stroke="#d9a441" stroke-width="3"/><text class="b" x="216" y="162">Ask in person.</text><text class="n" x="216" y="196">Nobody answered the emails.</text></g>
+<path d="M476 218V252" stroke="#56c6b0" stroke-width="4"/>
+<text class="n" x="428" y="285" text-anchor="end">Months later</text>
+<g><rect x="446" y="252" width="318" height="48" rx="12" fill="#56c6b0"/><text class="b y" x="462" y="285">Chloe plans a survey</text></g>
+</svg>

@@ -1,8 +1,11 @@
 #!/bin/sh
 # Connects one project folder on this Mac to the hub. The hub fills in the two values below.
-#   curl -fsSL <hub>/install | sh -s <code> [folder]
+#   curl -fsSL <hub>/install | sh -s -- <code> [folder]
 # It puts one program in ~/.local/bin, and starts it for you now and each time you log in.
-# To undo all of it: ~/.local/bin/pingless remove
+# With a code from a teammate's invite, that program also adds two steps to your Claude Code and Codex settings, at
+# the start of a session and before each message, and lets Claude Code run `pingless check`, `ask`, `done` and `drop`
+# without asking you.
+# To stop and disconnect: ~/.local/bin/pingless remove <project>. Then you can delete that file.
 set -eu
 HUB='@HUB@'
 SHA='@SHA@'

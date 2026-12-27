@@ -1,6 +1,6 @@
 [package]
 name = "pingless"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Information agent: reads one project folder, read-only, and answers questions that arrive through the hub."
 
@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive"] }
 ignore = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }  # a settings file keeps its order
 tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "2", features = ["json"] }
 

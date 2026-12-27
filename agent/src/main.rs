@@ -4,9 +4,15 @@
 //! through the hub. It is not the agent you work with: it cannot change, run
 //! or send anything other than its answers.
 //!
-//!   pingless connect <code>      join a project with a one-time code, then stay online
+//!   pingless connect <code>      connect a folder with a one-time code, then stay online
 //!   pingless run                 go online again later
 //!   pingless remove              stop, and forget this project
+//!   pingless auto on | off       have your coding agent check for overlap by itself
+//!   pingless check "<sentence>"  is a teammate already on this?
+//!   pingless done | drop <id>    that work has ended; add what was learned, if anything
+//!   pingless offer <id> <name>   leave it to a teammate with a better start
+//!   pingless take | decline <id> answer what a teammate left to you
+//!   pingless ask "<question>"    ask the project a question
 //!   pingless try "<question>"    see what it would answer, without any hub
 //!   pingless key set | forget    keep, or remove, your own model key in the keychain
 //!
@@ -14,6 +20,7 @@
 //! writes a short answer from the findings. Without one, answers are findings.
 
 mod address;
+mod auto;
 mod config;
 mod filter;
 mod keychain;
@@ -25,10 +32,12 @@ mod service;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::io::{BufRead, IsTerminal};
+use serde_json::json;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(name = "pingless", version, about = "Reads one project folder and answers teammates' questions about it.")]
@@ -42,6 +51,9 @@ enum Command {
     /// Join a project with the one-time code from the hub, then stay online.
     Connect {
         code: String,
+        /// Your name on the hub, when you join with a code from a teammate.
+        #[arg(long)]
+        name: Option<String>,
         /// Address of the hub.
         #[arg(long, default_value = "http://127.0.0.1:9000")]
         hub: String,
@@ -74,6 +86,51 @@ enum Command {
         #[arg(long)]
         config_dir: Option<PathBuf>,
     },
+    /// Ask whether a teammate is already on a piece of work, from inside a connected folder.
+    Check {
+        /// One sentence saying what is about to be built or changed. Teammates can read it.
+        what: String,
+    },
+    /// A piece of work is done: close its note on the team's list.
+    Done {
+        /// The id that `check` gave.
+        id: String,
+        /// One plain sentence a teammate should know, if there is one. Teammates can read it.
+        learned: Option<String>,
+    },
+    /// A piece of work is given up: close its note on the team's list.
+    Drop {
+        id: String,
+        /// Why, in one plain sentence. Teammates can read it.
+        learned: Option<String>,
+    },
+    /// Leave a piece of work to a teammate who has the better start. They see it in their next session.
+    Offer { id: String, teammate: String },
+    /// Take what a teammate left to you.
+    Take { id: String },
+    /// Turn down what a teammate left to you.
+    Decline { id: String },
+    /// Ask the project a question, from inside a connected folder. Waits up to 100 seconds.
+    Ask {
+        /// Teammates can read it.
+        #[arg(required_unless_present = "id")]
+        question: Option<String>,
+        /// Go on waiting for an answer that was not ready in time.
+        #[arg(long, conflicts_with = "question", allow_hyphen_values = true)]
+        id: Option<String>,
+    },
+    /// Have your coding agent check for overlap by itself before it starts something.
+    Auto {
+        #[arg(value_enum)]
+        setting: Switch,
+    },
+    /// Run by a coding agent when a session starts, and before each message.
+    #[command(hide = true)]
+    Hook {
+        /// Before a message: only what the owner has not heard yet.
+        #[arg(long)]
+        news: bool,
+    },
     /// Show what the agent would answer, without contacting any hub.
     Try {
         question: String,
@@ -86,6 +143,12 @@ enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -211,6 +274,93 @@ fn complaint(error: &anyhow::Error) -> String {
     format!("Error: {}", filter::plain(&format!("{error:#}")))
 }
 
+/// A word for a shell to read as it is.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-:".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// What to do when the hub wants another name. The code itself is not repeated: it still works.
+fn with_a_name(said: &str, program: &Path, hub: &str, folder: &Path, stay: bool) -> String {
+    format!(
+        "{}. The code still works. Ask the user what name they want, then run this with the same code:\n    {} connect THE_CODE --name THE_NAME --hub {} --folder {}{}",
+        if said.is_empty() { "The hub needs a name for you" } else { said.trim_end_matches('.') },
+        quoted(&program.to_string_lossy()),
+        quoted(hub),
+        quoted(&folder.to_string_lossy()),
+        if stay { " --stay" } else { "" }
+    )
+}
+
+/// A folder belongs to one project: of two, a check would go to the wrong team.
+fn not_connected_yet(here: &[config::Config], folder: &Path, program: &Path) -> Result<()> {
+    if let Some(other) = here.iter().find(|config| config.folder == folder) {
+        bail!(
+            "this folder is connected to \"{0}\" already, and a folder belongs to one project. Choose another folder, or disconnect it first: {1} remove {0}",
+            other.project,
+            quoted(&program.to_string_lossy())
+        );
+    }
+    Ok(())
+}
+
+/// The key of a project connected here that this hub still takes. It shows who is joining one more, unless
+/// they ask for another name.
+fn known_key<'a>(here: &'a [config::Config], hub: &str, name: Option<&str>) -> Option<&'a str> {
+    let same = |config: &&config::Config| config.hub.trim_end_matches('/') == hub.trim_end_matches('/') && name.is_none_or(|name| name == config.member);
+    here.iter().filter(same).find(|config| link::brief(config).is_ok()).map(|config| config.token.as_str())
+}
+
+/// The connection of the folder this runs in. There is no way to name another settings folder on the command line:
+/// a coding agent may run `check` and `ask` without a question, and such a folder would say which hub gets the words.
+fn connection_here() -> Result<config::Config> {
+    let here = std::env::current_dir()?;
+    auto::project_at(&config::dir(None)?, &here).with_context(|| format!("{} is not in a folder connected to a project", here.display()))
+}
+
+/// Judged as typed and as it will be sent: joining its lines can bring a label and its value together.
+fn without_secrets(text: &str) -> Result<String> {
+    let sent = link::sentence(text);
+    if let Some(kind) = filter::find_secret(text).or_else(|| filter::find_secret(&sent)) {
+        bail!("that sentence looks like it holds {kind}, so it was not sent. If it does not, say it in other words");
+    }
+    Ok(sent)
+}
+
+fn act(body: serde_json::Value) -> Result<()> {
+    println!("{}", link::work(&connection_here()?, body)?);
+    Ok(())
+}
+
+fn close(how: &str, id: &str, learned: Option<String>) -> Result<()> {
+    act(json!({ "do": how, "id": id, "learned": without_secrets(&learned.unwrap_or_default())? }))
+}
+
+const TRUST: &str = "In Codex, type /hooks once and approve the pingless entry. Until then Codex does not check. If it asks to run pingless with network access, allow it.";
+/// How long to wait for the agent to come online. After joining, a coding agent is waiting, and ends a command after two minutes.
+const ONLINE_WAIT: Duration = Duration::from_secs(90);
+const ONLINE_WAIT_JOINING: Duration = Duration::from_secs(25);
+
+/// After joining: turn the automatic check on, and give the coding agent that ran this what a new session starts with.
+/// Whatever goes wrong here takes one line. The folder is connected all the same.
+fn after_joining(settings: &config::Config, program: Result<String>, readers: Result<Vec<auto::Reader>>) -> String {
+    let (program, readers) = match (program, readers) {
+        (Ok(program), Ok(readers)) => (program, readers),
+        (Err(error), _) | (_, Err(error)) => return format!("The automatic check is not on: {error:#}"),
+    };
+    let (names, mut lines) = auto::on_for(&readers, &program);
+    if !names.is_empty() {
+        lines.insert(0, format!("The automatic check is on for {}.", names.join(" and ")));
+    }
+    if names.contains(&"Codex") {
+        lines.push(TRUST.to_string());
+    }
+    format!("{}\n\n{}", lines.join("\n"), auto::opening(settings, &program))
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
@@ -223,13 +373,25 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Connect { code, hub, folder, config_dir, no_run, stay } => {
+        Command::Connect { code, name, hub, folder, config_dir, no_run, stay } => {
             let folder = real_folder(&folder)?;
             not_everything(&folder, service::home().ok().as_deref())?;
             if stay {
                 service::check()?;
             }
-            let claimed = link::claim(&hub, &code)?;
+            // The code works once, so what can go wrong on this computer is found out before it is used.
+            let dir = std::path::absolute(config::dir(config_dir)?)?;
+            let here = config::all(&dir);
+            not_connected_yet(&here, &folder, &std::env::current_exe()?)?;
+            config::ready(&dir)?;
+            let joining = link::joins(&code);
+            let known = if joining { known_key(&here, &hub, name.as_deref()) } else { None };
+            let claimed = match link::claim(&hub, &code, name.as_deref(), known) {
+                Err(error) if error.is::<link::NameProblem>() => {
+                    bail!(with_a_name(&error.to_string(), &std::env::current_exe()?, &hub, &folder, stay))
+                }
+                claimed => claimed?,
+            };
             let settings = config::Config {
                 hub,
                 token: claimed.token,
@@ -239,17 +401,29 @@ fn run(command: Command) -> Result<()> {
                 skip: Vec::new(),
                 model: None,
             };
-            let dir = std::path::absolute(config::dir(config_dir)?)?;
             let saved = config::save(&dir, &settings)?;
             let seen = search::survey(&settings.folder, &settings.skip);
             if stay {
+                let (program, project) = (std::env::current_exe()?, &settings.project);
+                println!("Connected as {} on {project}.", settings.member);
                 println!("Reads only: {} ({} files; {} never read)", settings.folder.display(), seen.files, seen.never_read.len());
-                if service::start(&dir, &settings.project)? {
-                    println!("Connected. {} can now get answers from this folder, and it keeps running after a restart.", settings.project);
-                } else {
-                    println!("Set up, but not online yet. It keeps trying. What it says: {}", service::log_file(&dir, &settings.project)?.display());
+                // Before the wait below, so that it is done even if this is cut off there.
+                if joining {
+                    println!("{}\n", after_joining(&settings, auto::program(), service::home().map(|home| auto::readers(&home))));
                 }
-                println!("To stop and remove it: {} remove {}", std::env::current_exe()?.display(), settings.project);
+                match service::start(&dir, project, if joining { ONLINE_WAIT_JOINING } else { ONLINE_WAIT }) {
+                    Ok(true) => println!("Online. {project} can now get answers from this folder, and it keeps running after a restart."),
+                    Ok(false) => println!(
+                        "Not online yet. It keeps trying. If your Mac asks to let pingless read this folder, click Allow. What it says: {}",
+                        service::log_file(&dir, project)?.display()
+                    ),
+                    Err(error) => println!(
+                        "Not online: {}. To start it yourself: {} run --project {project}",
+                        filter::plain(&format!("{error:#}")),
+                        quoted(&program.to_string_lossy())
+                    ),
+                }
+                println!("To stop and remove it: {} remove {project}", quoted(&program.to_string_lossy()));
                 return Ok(());
             }
             println!("Set up as {}'s agent on {}.", settings.member, settings.project);
@@ -285,6 +459,16 @@ fn run(command: Command) -> Result<()> {
             let dir = config::dir(config_dir)?;
             let project = config::load(&dir, project.as_deref())?.project;
             service::remove(&dir, &project)?;
+            // With no project left there is nothing to check, so nothing of it stays in anyone's settings.
+            if !config::any(&dir) {
+                if let Ok(home) = service::home() {
+                    for reader in auto::readers(&home) {
+                        if let Err(error) = auto::off(&reader) {
+                            println!("The automatic check is still in {}'s settings: {}", reader.name, filter::plain(&format!("{error:#}")));
+                        }
+                    }
+                }
+            }
             println!("Removed. Nothing in this project's folder was changed, and {project} no longer gets answers from it.");
             Ok(())
         }
@@ -312,6 +496,86 @@ fn run(command: Command) -> Result<()> {
                 }
                 ended => ended,
             }
+        }
+        Command::Check { what } => {
+            println!("{}", link::check(&connection_here()?, &without_secrets(&what)?)?);
+            Ok(())
+        }
+        Command::Ask { question, id } => {
+            let settings = connection_here()?;
+            let answer = match id {
+                Some(id) => link::ask_again(&settings, &id)?,
+                None => link::ask(&settings, &without_secrets(&question.unwrap_or_default())?)?,
+            };
+            println!("{answer}");
+            Ok(())
+        }
+        Command::Auto { setting: Switch::On } => {
+            let program = auto::program()?;
+            let readers = auto::readers(&service::home()?);
+            let (names, problems) = auto::on_for(&readers, &program);
+            if names.is_empty() {
+                bail!(problems.join("\n"));
+            }
+            println!("On for {}. In a connected folder, it now checks with your teammates' agents before it starts something new,", names.join(" and "));
+            println!("and speaks up only if someone is already on it, or if it could not ask. They get one sentence it writes about the work, not your message.");
+            println!("It starts with your next session.");
+            for reader in readers.iter().filter(|reader| names.contains(&reader.name)) {
+                println!("Changed: {}", reader.file.display());
+            }
+            if names.contains(&"Codex") {
+                println!("{TRUST}");
+            }
+            for problem in problems {
+                println!("{problem}");
+            }
+            println!("For another coding agent, put these lines in the instructions it always reads:");
+            println!("    Before starting new work in a shared project, run {program} check \"<one sentence on the work>\" and do what it says.");
+            println!("    When that work ends, run {program} done ID \"<what was learned, if a teammate should know>\" with the id the check gave.");
+            Ok(())
+        }
+        Command::Auto { setting: Switch::Off } => {
+            let (mut found, mut problems) = (false, Vec::new());
+            for reader in auto::readers(&service::home()?) {
+                match auto::off(&reader) {
+                    Ok(true) => println!("Off. Taken out of {}", reader.file.display()),
+                    Ok(false) => continue,
+                    Err(error) => problems.push(format!("Still on for {}: {error:#}", reader.name)),
+                }
+                found = true;
+            }
+            if !problems.is_empty() {
+                bail!(problems.join("\n"));
+            }
+            if !found {
+                println!("It was not on.");
+            }
+            Ok(())
+        }
+        Command::Done { id, learned } => close("done", &id, learned),
+        Command::Drop { id, learned } => close("dropped", &id, learned),
+        Command::Offer { id, teammate } => act(json!({ "do": "offer", "id": id, "to": teammate })),
+        Command::Take { id } => act(json!({ "do": "take", "id": id })),
+        Command::Decline { id } => act(json!({ "do": "decline", "id": id })),
+        Command::Hook { news: true } => {
+            // As below. The message is on standard input, and stays there.
+            if let (Ok(here), Ok(dir)) = (std::env::current_dir(), config::dir(None)) {
+                if let Some(words) = auto::news(&dir, &here) {
+                    let _ = writeln!(std::io::stdout(), "{words}");
+                }
+            }
+            Ok(())
+        }
+        Command::Hook { news: false } => {
+            // Never in the way of a session: whatever goes wrong here, it says nothing.
+            let mut input = String::new();
+            let read = std::io::stdin().lock().take(64 * 1024).read_to_string(&mut input);
+            if let (Ok(_), Ok(dir), Ok(program)) = (read, config::dir(None), auto::program()) {
+                if let Some(words) = auto::hook(&dir, &input, &program) {
+                    let _ = writeln!(std::io::stdout(), "{words}");
+                }
+            }
+            Ok(())
         }
         Command::Try { question, folder } => {
             let folder = real_folder(&folder)?;
@@ -386,6 +650,101 @@ mod tests {
         }
         assert!(not_everything(&home.join("work"), Some(&home)).is_ok());
         assert!(not_everything(&home.join("work"), None).is_ok());
+    }
+
+    #[test]
+    fn a_name_the_hub_refuses_comes_with_the_command_to_run_again() {
+        let said = with_a_name("That name is taken.", Path::new("/x/bin/pingless"), "https://hub.example.com", Path::new("/x/ben's work"), true);
+        assert_eq!(
+            said,
+            "That name is taken. The code still works. Ask the user what name they want, then run this with the same code:\n    \
+/x/bin/pingless connect THE_CODE --name THE_NAME --hub https://hub.example.com --folder '/x/ben'\\''s work' --stay"
+        );
+        let whole = Cli::try_parse_from(["pingless", "connect", "join_x", "--name", "ben", "--hub", "https://hub.example.com", "--folder", "/x", "--stay"]);
+        assert!(matches!(whole.unwrap().command, Command::Connect { name: Some(name), stay: true, .. } if name == "ben"));
+    }
+
+    #[test]
+    fn check_and_ask_take_no_other_settings_folder() {
+        // A coding agent may run these two without a question, so nothing on the command line may say which hub gets the words.
+        for word in ["check", "ask"] {
+            assert!(Cli::try_parse_from(["pingless", word, "a sentence"]).is_ok());
+            assert!(Cli::try_parse_from(["pingless", word, "a sentence", "--config-dir", "x"]).is_err(), "{word}");
+            assert!(Cli::try_parse_from(["pingless", word]).is_err(), "{word}");
+        }
+        assert!(Cli::try_parse_from(["pingless", "ask", "--id=-a1"]).is_ok());
+        assert!(Cli::try_parse_from(["pingless", "ask", "a question", "--id=a1"]).is_err());
+    }
+
+    fn connection(hub: &str, project: &str, folder: &Path) -> config::Config {
+        let (hub, token, project) = (hub.into(), format!("made-up-key-{project}"), project.into());
+        config::Config { hub, token, member: "ben".into(), project, folder: folder.to_path_buf(), skip: Vec::new(), model: None }
+    }
+
+    #[test]
+    fn a_folder_belongs_to_one_project() {
+        let here = [connection("https://hub.example.com", "acme", Path::new("/x/work"))];
+        let refused = not_connected_yet(&here, Path::new("/x/work"), Path::new("/x/bin/pingless")).unwrap_err().to_string();
+        assert!(refused.contains("connected to \"acme\" already") && refused.ends_with("/x/bin/pingless remove acme"), "{refused}");
+        for other in ["/x/work/web", "/x", "/x/work-2"] {
+            assert!(not_connected_yet(&here, Path::new(other), Path::new("/x/bin/pingless")).is_ok(), "{other}");
+        }
+    }
+
+    #[test]
+    fn someone_the_hub_knows_joins_with_a_key_it_still_takes() {
+        let (listener, address) = link::tests::local_hub();
+        let hub = link::tests::serve(listener, vec![("401 Unauthorized", "{}"), ("200 OK", r#"{"project":"b","text":""}"#)]);
+        let here = [connection("http://127.0.0.1:1", "a", Path::new("/a")), connection(&address, "b", Path::new("/b")), connection(&address, "c", Path::new("/c"))];
+        // The other hub's key goes nowhere, and one this hub has dropped is passed over.
+        assert_eq!(known_key(&here, &format!("{address}/"), None), Some("made-up-key-c"));
+        assert!(hub.join().unwrap().iter().all(|request| !request.contains("made-up-key-a")));
+        // Another name is another person.
+        assert_eq!(known_key(&here, &address, Some("dana")), None);
+    }
+
+    #[test]
+    fn a_sentence_with_a_secret_in_it_is_not_sent() {
+        assert_eq!(without_secrets("Add rate\n limiting").unwrap(), "Add rate limiting");
+        for text in ["db_password: tangerine4821", "db_password:\ntangerine4821", "db_pass\u{1b}[0mword: tangerine4821"] {
+            let refused = without_secrets(text).unwrap_err().to_string();
+            assert!(refused.contains("was not sent") && !refused.contains("tangerine"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn after_joining_the_check_is_on_and_the_agent_can_start() {
+        let home = tempfile::tempdir().unwrap();
+        let readers = || {
+            std::fs::create_dir_all(home.path().join("codex")).unwrap();
+            Ok(auto::readers_in(&home.path().join("claude"), &home.path().join("codex")))
+        };
+        let settings = |hub: String| config::Config {
+            hub,
+            token: "made-up-hub-key".into(),
+            member: "ben".into(),
+            project: "acme-pilot".into(),
+            folder: home.path().to_path_buf(),
+            skip: Vec::new(),
+            model: None,
+        };
+        std::fs::create_dir(home.path().join("claude")).unwrap();
+        let (listener, address) = link::tests::local_hub();
+        let hub = link::tests::serve(listener, vec![("200 OK", r#"{"project":"acme-pilot","text":"The goal: one import API"}"#)]);
+        let said = after_joining(&settings(address), Ok("/x/pingless".into()), readers());
+        hub.join().unwrap();
+        assert!(said.starts_with("The automatic check is on for Claude Code and Codex.\nIn Codex, type /hooks once"), "{said}");
+        assert!(said.contains("The goal: one import API") && said.contains("/x/pingless check \""), "{said}");
+        assert!(!said.contains("made-up-hub-key"));
+
+        // It cannot be turned on: one line on why, and still what a session starts with.
+        std::fs::write(home.path().join("claude/settings.json"), "{ // mine").unwrap();
+        std::fs::write(home.path().join("codex/hooks.json"), "{ // mine").unwrap();
+        let said = after_joining(&settings(link::tests::local_hub().1), Ok("/x/pingless".into()), readers());
+        assert!(said.starts_with("Not on for Claude Code: ") && said.contains("\nNot on for Codex: "), "{said}");
+        assert!(said.contains("/x/pingless check \""), "{said}");
+        let said = after_joining(&settings(link::tests::local_hub().1), Err(anyhow::anyhow!("this program has to be called pingless")), readers());
+        assert_eq!(said, "The automatic check is not on: this program has to be called pingless");
     }
 
     #[test]

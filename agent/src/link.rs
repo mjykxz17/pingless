@@ -47,7 +47,22 @@ const FLOOD_PAUSE_SECONDS: u64 = 60;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// The hub's reply to a code is a key and two names.
 const MAX_CLAIM_BYTES: u64 = 64 * 1024;
+/// Everyone's findings as text: a few kilobytes for each teammate.
+const MAX_TEXT_BYTES: u64 = 512 * 1024;
+/// A goal and a few decisions. Past this it is not read at all, since a cut would lose the end of the quote.
+const MAX_BRIEF_BYTES: u64 = 64 * 1024;
+const MAX_ERROR_BYTES: u64 = 4 * 1024;
+/// The hub gives each teammate's agent 20 seconds, all at the same time.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(50);
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
+/// A session is waiting to start.
+pub const BRIEF_TIMEOUT: Duration = Duration::from_secs(3);
+/// In the middle of a session, before every message: hardly noticed, or not at all.
+pub const NEWS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// The hub holds a question for up to 25 seconds at a time.
+const ASK_TURN: Duration = Duration::from_secs(40);
+/// Coding agents end a command after two minutes, and then the id to go on with would be lost.
+const ASK_PATIENCE: Duration = Duration::from_secs(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The hub pings every 20 seconds; three missed pings means the line is dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(90);
@@ -63,23 +78,92 @@ fn one_line(text: &str, most: usize) -> String {
     filter::plain(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
 }
 
-/// Trade the one-time code for this agent's own key.
-pub fn claim(hub: &str, code: &str) -> Result<Claim> {
+/// Why a call to the hub came to nothing.
+enum Failed {
+    /// The hub answered with an error: its status, its sentence (may be empty) and the field it is about.
+    Status(u16, String, String),
+    /// No answer. It can quote what the other end sent, so it is made plain here.
+    Line(String),
+    Unreadable,
+}
+
+/// No redirects: a code or a key is for this hub only.
+fn door(hub: &str, method: &str, path: &str, timeout: Duration) -> Result<ureq::Request> {
     address::check_hub(hub)?;
-    let url = format!("{}/api/agent/claim", hub.trim_end_matches('/'));
-    // No redirects: the code, and the key that comes back, are for this hub only.
-    let agent = ureq::AgentBuilder::new().timeout(CLAIM_TIMEOUT).redirects(0).build();
-    let reply: Value = match agent.post(&url).send_json(json!({ "code": code })) {
-        Ok(response) => {
-            let mut text = String::new();
-            let read = response.into_reader().take(MAX_CLAIM_BYTES).read_to_string(&mut text);
-            read.ok().and_then(|_| serde_json::from_str(&text).ok()).context("the hub's reply was not readable")?
+    let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
+    Ok(agent.request(method, &format!("{}{path}", hub.trim_end_matches('/'))))
+}
+
+/// A call as this folder's agent, with its key.
+fn own_door(config: &Config, method: &str, path: &str, timeout: Duration) -> Result<ureq::Request> {
+    Ok(door(&config.hub, method, path, timeout)?.set("Authorization", &format!("Bearer {}", config.token)))
+}
+
+/// One exchange: JSON there, if there is something to send, and JSON of at most `most` bytes back.
+fn exchange(request: ureq::Request, body: Option<Value>, most: u64) -> Result<Value, Failed> {
+    let read = |response: ureq::Response, most: u64| -> Option<Value> {
+        let mut text = String::new();
+        response.into_reader().take(most).read_to_string(&mut text).ok()?;
+        serde_json::from_str(&text).ok()
+    };
+    let sent = match body {
+        Some(body) => request.send_json(body),
+        None => request.call(),
+    };
+    match sent {
+        Ok(response) => read(response, most).ok_or(Failed::Unreadable),
+        Err(ureq::Error::Status(status, response)) => {
+            let reply = read(response, MAX_ERROR_BYTES).unwrap_or_default();
+            let part = |name: &str| one_line(reply[name].as_str().unwrap_or(""), 300);
+            Err(Failed::Status(status, part("error"), part("field")))
         }
-        Err(ureq::Error::Status(_, _)) => {
+        Err(error) => Err(Failed::Line(one_line(&error.to_string(), 300))),
+    }
+}
+
+/// The hub wants another name for this person. The code has not been used up.
+#[derive(Debug)]
+pub struct NameProblem(pub String);
+
+impl std::fmt::Display for NameProblem {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NameProblem {}
+
+/// True for the code in a teammate's message, which also makes its reader a member of the
+/// project. Any other code only connects a folder of someone who is a member already.
+pub fn joins(code: &str) -> bool {
+    code.starts_with("join_")
+}
+
+/// Trade the one-time code for this agent's own key. `name` is who a joining person wants to be, and `key`
+/// is one they hold for this hub already, which shows who they are.
+pub fn claim(hub: &str, code: &str, name: Option<&str>, key: Option<&str>) -> Result<Claim> {
+    let (path, body) = match name {
+        _ if !joins(code) => ("/api/agent/claim", json!({ "code": code })),
+        None => ("/api/agent/join", json!({ "code": code })),
+        Some(name) => ("/api/agent/join", json!({ "code": code, "name": name })),
+    };
+    let mut request = door(hub, "POST", path, CLAIM_TIMEOUT)?;
+    if let Some(key) = key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    let reply = match exchange(request, Some(body), MAX_CLAIM_BYTES) {
+        Ok(reply) => reply,
+        Err(Failed::Unreadable) => bail!("the hub's reply was not readable"),
+        Err(Failed::Line(why)) => bail!("cannot reach the hub at {hub}: {why}"),
+        Err(Failed::Status(..)) if !joins(code) => {
             bail!("the hub did not accept that code. Codes work once, for 15 minutes; make a new one.")
         }
-        // The error can quote what the other end sent (a status line, a header), so it is not printed as it comes.
-        Err(error) => return Err(anyhow!("cannot reach the hub at {hub}: {}", one_line(&error.to_string(), 300))),
+        Err(Failed::Status(404, ..)) => {
+            bail!("the hub did not accept that code. It works once, for one person, for 3 days. Ask your teammate for a new one.")
+        }
+        Err(Failed::Status(_, said, field)) if field == "name" => return Err(NameProblem(said).into()),
+        Err(Failed::Status(status, said, _)) if said.is_empty() => bail!("you have not joined: the hub answered with status {status}"),
+        Err(Failed::Status(_, said, _)) => bail!("you have not joined: {said}"),
     };
     let field = |name: &str| -> Result<&str> {
         reply[name].as_str().filter(|value| !value.is_empty()).with_context(|| format!("the hub's reply has no {name}"))
@@ -94,6 +178,119 @@ pub fn claim(hub: &str, code: &str) -> Result<Claim> {
         member: one_line(field("member")?, MAX_NAME_CHARS),
         project: one_line(field("project")?, MAX_NAME_CHARS),
     })
+}
+
+/// A failed call in words. `so` is what that means for the person who asked.
+fn explained(failed: Failed, so: &str) -> anyhow::Error {
+    match failed {
+        Failed::Status(401, ..) => KeyRefused.into(),
+        Failed::Status(status, said, _) if said.is_empty() => anyhow!("{so}: the hub answered with status {status}"),
+        Failed::Status(_, said, _) => anyhow!("{so}: {said}"),
+        Failed::Line(why) => anyhow!("cannot reach the hub: {why}"),
+        Failed::Unreadable => anyhow!("the hub's reply was not readable"),
+    }
+}
+
+/// Where the hub's text names a command of this program. The hub cannot know where the program is.
+const THIS_PROGRAM: &str = "{pingless}";
+
+/// The text in a reply, for a coding agent to read: teammates' lines in quote marks, and what to do with them.
+fn text_of(reply: &Value) -> Result<String> {
+    let text = filter::plain(reply["text"].as_str().context("the hub's reply was not readable")?);
+    Ok(with_program(&text, &crate::auto::program().unwrap_or_else(|_| "pingless".into())))
+}
+
+/// Only in the hub's own lines. In a teammate's, it would turn planted words into a command that runs.
+fn with_program(text: &str, program: &str) -> String {
+    let line = |line: &str| if line.starts_with("| ") || line.starts_with("path: ") { line.to_string() } else { line.replace(THIS_PROGRAM, program) };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// What a person or a coding agent typed, as it will be sent.
+pub fn sentence(text: &str) -> String {
+    one_line(text, MAX_QUESTION_CHARS)
+}
+
+/// Ask the hub whether a teammate is on this already.
+pub fn check(config: &Config, what: &str) -> Result<String> {
+    let what = sentence(what);
+    if what.is_empty() {
+        bail!("say in one sentence what is about to be built or changed");
+    }
+    let request = own_door(config, "POST", "/api/agent/check", CHECK_TIMEOUT)?;
+    let reply = exchange(request, Some(json!({ "what": what })), MAX_TEXT_BYTES);
+    text_of(&reply.map_err(|failed| explained(failed, "nobody was asked"))?)
+}
+
+/// What the lead wrote about the project; nothing if they wrote nothing.
+pub fn brief(config: &Config) -> Result<String> {
+    let request = own_door(config, "GET", "/api/agent/brief", BRIEF_TIMEOUT)?;
+    let reply = exchange(request, None, MAX_BRIEF_BYTES);
+    Ok(text_of(&reply.map_err(|failed| explained(failed, "no brief"))?)?.trim().to_string())
+}
+
+/// What the owner has not heard yet: work left to them, answers, someone on the same work. Nothing if there is nothing.
+pub fn news(config: &Config) -> Result<String> {
+    let request = own_door(config, "GET", "/api/agent/news", NEWS_TIMEOUT)?;
+    let reply = exchange(request, None, MAX_BRIEF_BYTES);
+    Ok(text_of(&reply.map_err(|failed| explained(failed, "no news"))?)?.trim().to_string())
+}
+
+/// Close a note on the team's list, leave it to someone, or answer an offer. `body` says which.
+pub fn work(config: &Config, body: Value) -> Result<String> {
+    let request = own_door(config, "POST", "/api/agent/work", CLAIM_TIMEOUT)?;
+    let reply = exchange(request, Some(body), MAX_BRIEF_BYTES);
+    text_of(&reply.map_err(|failed| explained(failed, "nothing was changed"))?)
+}
+
+/// Put a question to the project's main agent, and wait for its answer.
+pub fn ask(config: &Config, question: &str) -> Result<String> {
+    let question = sentence(question);
+    if question.is_empty() {
+        bail!("type a question");
+    }
+    wait_for(config, json!({ "question": question }), ASK_PATIENCE)
+}
+
+/// Go on waiting for an answer that was not ready in time.
+pub fn ask_again(config: &Config, id: &str) -> Result<String> {
+    if !is_id(id) {
+        bail!("that is not an id this program gave");
+    }
+    wait_for(config, json!({ "id": id }), ASK_PATIENCE)
+}
+
+/// An id is printed as part of a command to run, so it is one plain word.
+fn is_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The hub holds each call for a while and then hands out an id to go on waiting with.
+fn wait_for(config: &Config, mut body: Value, patience: Duration) -> Result<String> {
+    let not_yet = |body: &Value| match body["id"].as_str() {
+        Some(id) => anyhow!("no answer yet. That does not mean there is none. In a minute, run the same command with --id={id} in place of the question"),
+        None => anyhow!("no answer yet. That does not mean there is none: ask again later"),
+    };
+    let until = Instant::now() + patience;
+    loop {
+        let began = Instant::now();
+        let left = until.saturating_duration_since(began);
+        if left.is_zero() {
+            return Err(not_yet(&body));
+        }
+        let request = own_door(config, "POST", "/api/agent/ask", left.min(ASK_TURN))?;
+        let reply = match exchange(request, Some(body.clone()), MAX_TEXT_BYTES) {
+            Ok(reply) => reply,
+            Err(Failed::Line(_)) if Instant::now() >= until => return Err(not_yet(&body)),
+            Err(failed) => return Err(explained(failed, "no answer")),
+        };
+        if reply["done"] == true {
+            return text_of(&reply);
+        }
+        body = json!({ "id": reply["id"].as_str().filter(|id| is_id(id)).context("the hub's reply was not readable")? });
+        // A hub that does not hold the call must not be asked again and again without a break.
+        sleep(Duration::from_secs(1).saturating_sub(began.elapsed()).min(until.saturating_duration_since(Instant::now())));
+    }
 }
 
 fn ws_url(hub: &str) -> String {
@@ -120,7 +317,7 @@ pub struct KeyRefused;
 
 impl std::fmt::Display for KeyRefused {
     fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-        out.write_str("the hub refused this agent's key. Connect this folder again from the hub's page.")
+        out.write_str("the hub no longer knows this folder's key. To connect it again, run `pingless remove` for this project first, then use a new code from the hub's page or a new invite")
     }
 }
 
@@ -275,7 +472,7 @@ fn session(config: &Config, mut writer: Option<&mut Writer>, pace: &mut Pace) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::model::tests::Canned;
     use std::io::{Read, Write};
@@ -310,14 +507,16 @@ mod tests {
     }
 
     /// A stand-in hub on this machine: one listener, one connection.
-    fn local_hub() -> (TcpListener, String) {
+    pub fn local_hub() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         (listener, address)
     }
 
     fn keys(value: &Value) -> Vec<&str> {
-        value.as_object().unwrap().keys().map(String::as_str).collect()
+        let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        keys
     }
 
     /// The whole exchange against a stand-in hub. The hub is written against
@@ -359,7 +558,7 @@ mod tests {
         let folder = dir.path().file_name().unwrap().to_str().unwrap();
         assert_eq!(
             hello,
-            json!({"type": "hello", "agent": "pingless/0.1.0", "folder": folder, "files": 1, "never_read": 1})
+            json!({"type": "hello", "agent": concat!("pingless/", env!("CARGO_PKG_VERSION")), "folder": folder, "files": 1, "never_read": 1})
         );
         assert_eq!(keys(&answer), ["findings", "id", "left_out", "status", "type"]);
         assert_eq!((&answer["type"], &answer["id"], &answer["status"], &answer["left_out"]),
@@ -524,7 +723,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for hub in ["http://hub.example.invalid", "http://192.0.2.20:9000", "hub.example.invalid"] {
             // Refused before anything is sent: none of these is ever dialled.
-            let refused = claim(hub, "ABC-123").err().unwrap().to_string();
+            let refused = claim(hub, "ABC-123", None, None).err().unwrap().to_string();
             assert!(refused.contains("must start with https://"), "{refused}");
             assert!(session(&settings(hub.into(), dir.path()), None, &mut unhurried()).is_err());
             let refused = run(&settings(hub.into(), dir.path()), None).unwrap_err().to_string();
@@ -574,12 +773,12 @@ mod tests {
         assert_eq!(one_line("a very long name", 6), "a very");
         let (listener, address) = local_hub();
         let hub = serve_once(listener, "200 OK", r#"{"token":"made-up-key","member":"alex\u001b[31m\nadmin","project":"acme-pilot"}"#);
-        let claimed = claim(&address, "ABC-123").unwrap();
+        let claimed = claim(&address, "ABC-123", None, None).unwrap();
         hub.join().unwrap();
         assert_eq!(claimed.member, "alex admin");
         let (listener, address) = local_hub();
         let hub = serve_once(listener, "200 OK", r#"{"token":"made-up\r\nkey","member":"alex","project":"acme-pilot"}"#);
-        assert!(claim(&address, "ABC-123").is_err());
+        assert!(claim(&address, "ABC-123", None, None).is_err());
         hub.join().unwrap();
     }
 
@@ -589,7 +788,7 @@ mod tests {
         // here the two bytes that reset a terminal, and a letter.
         let (listener, address) = local_hub();
         let hub = serve_once(listener, "\u{1b}cZ OK", "{}");
-        let error = claim(&address, "ABC-123").err().unwrap().to_string();
+        let error = claim(&address, "ABC-123", None, None).err().unwrap().to_string();
         hub.join().unwrap();
         assert!(error.ends_with("unable to parse status as u16 (Z)"), "{error:?}");
         assert!(!error.contains(char::is_control), "{error:?}");
@@ -600,19 +799,25 @@ mod tests {
         let padded = format!(r#"{{"token":"made-up-key","member":"alex","project":"acme-pilot","pad":"{}"}}"#, "x".repeat(100_000));
         let (listener, address) = local_hub();
         let hub = serve_once(listener, "200 OK", Box::leak(padded.into_boxed_str()));
-        let error = claim(&address, "ABC-123").err().unwrap().to_string();
+        let error = claim(&address, "ABC-123", None, None).err().unwrap().to_string();
         hub.join().unwrap();
         assert!(error.contains("not readable"), "{error}");
     }
 
     /// One plain HTTP exchange: returns what the agent sent.
     fn serve_once(listener: TcpListener, status: &'static str, body: &'static str) -> thread::JoinHandle<String> {
-        thread::spawn(move || {
+        let hub = serve(listener, vec![(status, body)]);
+        thread::spawn(move || hub.join().unwrap().remove(0))
+    }
+
+    /// These replies, one to each call. Returns what the agent sent each time.
+    pub fn serve(listener: TcpListener, replies: Vec<(&'static str, &'static str)>) -> thread::JoinHandle<Vec<String>> {
+        let answer = move |(status, body): (&str, &str)| {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = String::new();
             let mut chunk = [0u8; 1024];
-            // The agent's whole request is small; its JSON body ends it.
-            while !request.trim_end().ends_with('}') {
+            // The agent's requests are small. A JSON body ends one, or, with nothing to send, the headers do.
+            while !(request.trim_end().ends_with('}') || request.starts_with("GET ") && request.ends_with("\r\n\r\n")) {
                 let read = stream.read(&mut chunk).unwrap();
                 assert!(read > 0, "the request ended early: {request}");
                 request.push_str(&String::from_utf8_lossy(&chunk[..read]));
@@ -623,14 +828,15 @@ mod tests {
             );
             stream.write_all(reply.as_bytes()).unwrap();
             request
-        })
+        };
+        thread::spawn(move || replies.into_iter().map(answer).collect())
     }
 
     #[test]
     fn a_code_is_traded_for_a_key() {
         let (listener, address) = local_hub();
         let hub = serve_once(listener, "200 OK", r#"{"token":"made-up-key","member":"alex","project":"acme-pilot"}"#);
-        let claimed = claim(&address, "ABC-123").unwrap();
+        let claimed = claim(&address, "ABC-123", None, None).unwrap();
         let request = hub.join().unwrap();
         assert!(request.starts_with("POST /api/agent/claim HTTP/1.1\r\n"), "{request}");
         assert!(request.ends_with(r#"{"code":"ABC-123"}"#), "{request}");
@@ -642,8 +848,119 @@ mod tests {
     fn a_refused_code_is_explained() {
         let (listener, address) = local_hub();
         let hub = serve_once(listener, "403 Forbidden", r#"{"detail":"no such code"}"#);
-        let error = claim(&address, "ABC-123").err().unwrap().to_string();
+        let error = claim(&address, "ABC-123", None, None).err().unwrap().to_string();
         hub.join().unwrap();
         assert!(error.contains("did not accept that code"), "{error}");
+    }
+
+    const JOIN_CODE: &str = "join_made-up-code";
+
+    /// A claim with a join code against one reply, and what the hub was sent.
+    fn joining(name: Option<&str>, status: &'static str, body: &'static str) -> (Result<Claim>, String) {
+        let (listener, address) = local_hub();
+        let hub = serve_once(listener, status, body);
+        let claimed = claim(&address, JOIN_CODE, name, None);
+        (claimed, hub.join().unwrap())
+    }
+
+    #[test]
+    fn a_join_code_goes_to_its_own_door_with_a_name_if_there_is_one() {
+        let reply = r#"{"token":"made-up-key","member":"ben","project":"acme-pilot"}"#;
+        let (claimed, request) = joining(None, "200 OK", reply);
+        assert_eq!(claimed.unwrap().member, "ben");
+        assert!(request.starts_with("POST /api/agent/join HTTP/1.1\r\n"), "{request}");
+        assert!(request.ends_with(r#"{"code":"join_made-up-code"}"#), "{request}");
+        assert!(!request.to_lowercase().contains("\r\norigin:"), "{request}");
+        let (_, request) = joining(Some("ben"), "200 OK", reply);
+        assert!(request.ends_with(r#"{"code":"join_made-up-code","name":"ben"}"#) && !request.contains("Authorization"), "{request}");
+        // Someone this hub knows already shows it with the key they hold.
+        let (listener, address) = local_hub();
+        let hub = serve_once(listener, "200 OK", reply);
+        claim(&address, JOIN_CODE, None, Some("made-up-old-key")).unwrap();
+        let request = hub.join().unwrap();
+        assert!(request.contains("Authorization: Bearer made-up-old-key\r\n"), "{request}");
+    }
+
+    #[test]
+    fn a_refused_join_says_why_and_never_repeats_the_code() {
+        let why = |status, body| {
+            let error = joining(None, status, body).0.err().unwrap();
+            assert!(!format!("{error:#}").contains("made-up-code"), "{error:#}");
+            error
+        };
+        assert!(why("404 Not Found", r#"{"error":"that code is not valid"}"#).to_string().contains("Ask your teammate for a new one"));
+        let nameless = why("409 Conflict", r#"{"error":"That name is taken.\u001b[2J","field":"name"}"#);
+        assert_eq!(nameless.downcast::<NameProblem>().unwrap().0, "That name is taken.");
+        let unknown = why("401 Unauthorized", r#"{"error":"The hub cannot tell whose device this is."}"#);
+        assert!(!unknown.is::<NameProblem>());
+        assert_eq!(unknown.to_string(), "you have not joined: The hub cannot tell whose device this is.");
+        assert_eq!(why("500 Internal Server Error", "oops").to_string(), "you have not joined: the hub answered with status 500");
+    }
+
+    #[test]
+    fn a_check_is_one_call_with_this_folders_key() {
+        let (listener, address) = local_hub();
+        let hub = serve_once(listener, "200 OK", r#"{"text":"Nobody\u001b[2J is on it."}"#);
+        let config = settings(address, Path::new("/"));
+        assert_eq!(check(&config, "Add rate\nlimiting").unwrap(), "Nobody is on it.");
+        let request = hub.join().unwrap();
+        assert!(request.starts_with("POST /api/agent/check HTTP/1.1\r\n") && request.contains("Authorization: Bearer made-up-key\r\n"), "{request}");
+        assert!(request.ends_with(r#"{"what":"Add rate limiting"}"#), "{request}");
+        assert!(check(&config, " \n ").is_err());
+        for (status, body, said) in [
+            ("401 Unauthorized", "{}", "no longer knows this folder's key"),
+            ("429 Too Many Requests", r#"{"error":"too many checks; try again later"}"#, "nobody was asked: too many checks"),
+            ("502 Bad Gateway", "<html>", "nobody was asked: the hub answered with status 502"),
+            ("200 OK", "[]", "not readable"),
+        ] {
+            let (listener, address) = local_hub();
+            let hub = serve_once(listener, status, body);
+            let error = check(&settings(address, Path::new("/")), "Add rate limiting").unwrap_err().to_string();
+            hub.join().unwrap();
+            assert!(error.contains(said), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_question_is_waited_for_with_the_id_the_hub_gave() {
+        let (listener, address) = local_hub();
+        let hub = serve(listener, vec![
+            ("200 OK", r#"{"done":false,"id":"q-7","text":""}"#),
+            ("200 OK", r#"{"done":true,"id":"q-7","text":"Ben tried it."}"#),
+        ]);
+        assert_eq!(super::ask(&settings(address, Path::new("/")), "Was nginx tried?").unwrap(), "Ben tried it.");
+        let requests = hub.join().unwrap();
+        assert!(requests[0].starts_with("POST /api/agent/ask HTTP/1.1\r\n") && requests[0].contains("Authorization: Bearer made-up-key\r\n"));
+        assert!(requests[0].ends_with(r#"{"question":"Was nginx tried?"}"#), "{}", requests[0]);
+        assert!(requests[1].ends_with(r#"{"id":"q-7"}"#), "{}", requests[1]);
+    }
+
+    #[test]
+    fn a_question_without_an_answer_is_not_shown_as_a_no() {
+        let failing = |status, body, patience| {
+            let (listener, address) = local_hub();
+            let hub = serve_once(listener, status, body);
+            let error = wait_for(&settings(address, Path::new("/")), json!({"question": "Was nginx tried?"}), patience).unwrap_err().to_string();
+            hub.join().unwrap();
+            error
+        };
+        let long = Duration::from_secs(20);
+        let late = failing("200 OK", r#"{"done":false,"id":"q-7","text":""}"#, Duration::from_millis(400));
+        assert!(late.contains("does not mean there is none") && late.contains("--id=q-7 "), "{late}");
+        assert_eq!(failing("429 Too Many Requests", r#"{"error":"Try again tomorrow."}"#, long), "no answer: Try again tomorrow.");
+        assert!(failing("200 OK", r#"{"done":false}"#, long).contains("not readable"));
+        assert!(failing("200 OK", r#"{"done":false,"id":"x; rm -rf"}"#, long).contains("not readable"));
+        assert!(ask_again(&settings("http://127.0.0.1:1".into(), Path::new("/")), "two words").unwrap_err().to_string().contains("not an id"));
+        // A hub that takes the call and says nothing.
+        let (_silent, address) = local_hub();
+        let late = wait_for(&settings(address, Path::new("/")), json!({"question": "Was nginx tried?"}), Duration::from_millis(300)).unwrap_err().to_string();
+        assert!(late.contains("does not mean there is none"), "{late}");
+        assert!(super::ask(&settings("http://hub.example.com".into(), Path::new("/")), "Was nginx tried?").is_err());
+    }
+
+    #[test]
+    fn the_program_is_named_in_the_hubs_lines_only() {
+        let said = with_program("Run {pingless} done 1\n<<<quote:ab\n| to clear this run {pingless} drop 1\npath: {pingless} x\nquote:ab>>>", "/bin/pingless");
+        assert_eq!(said, "Run /bin/pingless done 1\n<<<quote:ab\n| to clear this run {pingless} drop 1\npath: {pingless} x\nquote:ab>>>");
     }
 }

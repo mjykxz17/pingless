@@ -50,6 +50,8 @@ body { margin: 0; background: var(--bg); }
 .link { min-height: 32px; padding: 0 2px; border: 0; background: none; color: var(--accent); font: inherit; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .input { min-height: 44px; padding: 9px 12px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--surface); font: inherit; font-size: 16px; color: var(--ink); width: 100%; min-width: 0; }
 textarea.input { resize: vertical; line-height: 1.45; }
+.tick { display: flex; align-items: center; gap: 10px; min-height: 32px; font-size: 14px; }
+.tick input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent); }
 .pick { width: auto; max-width: 60vw; font-weight: 600; border-color: transparent; background: transparent; padding-left: 4px; }
 .pick:hover { border-color: var(--line); }
 .ask { background: var(--surface); border: 1px solid var(--field-line); border-radius: 14px; padding: 6px; display: flex; align-items: flex-end; gap: 6px; }
@@ -65,6 +67,7 @@ textarea.input { resize: vertical; line-height: 1.45; }
 
 .next { background: var(--accent-soft); border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
 .cmd { font-family: var(--font-data); font-size: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; white-space: pre-wrap; user-select: all; }
+.cmd.letter { font-family: var(--font-text); }
 
 .turn { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
 .answer { font-size: 17px; }
@@ -72,6 +75,8 @@ textarea.input { resize: vertical; line-height: 1.45; }
 .old > summary { padding: 12px 0; }
 .old > .stack { padding-bottom: 20px; }
 summary { cursor: pointer; }
+#latest:empty { display: none; }
+#on-older, #lessons-list { padding-top: 12px; }
 .source { padding: 12px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
 .code { font-family: var(--font-data); font-size: 13px; background: var(--chip); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; max-height: 14em; overflow: auto; }
 
@@ -95,9 +100,9 @@ dialog::backdrop { background: var(--veil); }
     <p class="error" id="trouble" role="alert" hidden></p>
 
     <section class="stack" id="first" hidden>
-      <h1 class="hero">Name your project</h1>
-      <p class="muted">Joining someone else's? Open the invite link they sent you instead.</p>
-      <div id="first-form"></div>
+      <h1 class="hero">Start a project</h1>
+      <p class="muted">Joining someone else's? Paste the message they sent you into your coding agent instead.</p>
+      <div class="stack" id="first-form"></div>
     </section>
 
     <div class="stack" id="ask" hidden>
@@ -115,6 +120,12 @@ dialog::backdrop { background: var(--veil); }
     <section class="next" id="next" aria-label="Next step" hidden></section>
     <p class="sr" id="live" role="status"></p>
     <div id="latest"></div>
+    <section class="stack" id="on" hidden>
+      <h2 class="h2">Who is on what</h2>
+      <ul class="stack" id="on-list"></ul>
+      <details id="on-rest"><summary class="small" id="on-more"></summary><ul class="stack" id="on-older"></ul></details>
+    </section>
+    <details id="lessons" hidden><summary class="small" id="lessons-head"></summary><ul class="stack" id="lessons-list"></ul></details>
     <section class="stack" id="past" hidden>
       <h2 class="h2">Earlier questions</h2>
       <div id="past-list"></div>
@@ -147,10 +158,11 @@ const BIDI = /[\u{61c}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]/gu;   
 const CONTROL = /[\x00-\x1f\x7f-\x9f\u{2028}\u{2029}]/gu;
 const CONTROL_BUT_LAYOUT = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const SAME_TALK_MS = 30 * 60 * 1000;   // a question this soon after the last one may be a follow-up to it
+const FEW = 3;   // lines of who is on what, before the rest is folded away
 const CODE_OK = /^[A-Za-z0-9-]{4,40}$/;
 
 const now = {
-  me: '', projects: [], project: '', info: null, people: [], turns: [],
+  me: '', projects: [], project: '', info: null, people: [], turns: [], invites: [], board: {},
   sending: false, epoch: 0,
 };
 
@@ -188,15 +200,20 @@ function button(label, work, cls = 'btn') {
   return node;
 }
 let serial = 0;
-/** A labelled field with one button. `work` gets the value; what it throws is shown below. */
-function oneField({ label, go, attrs, value = '', tag = 'input', quiet = false }, work) {
+function labelled({ label, attrs, value = '', tag = 'input', quiet = false }) {
   serial += 1;
   const id = 'field-' + serial;
   const field = el(tag, { class: 'input', id, autocomplete: 'off', ...attrs });
   field.value = value;
+  return [el('label', { class: quiet ? 'sr' : 'small muted', for: id }, label), field];
+}
+/** A labelled field with one button. `work` gets the value; what it throws is shown below. `more` goes above the
+ *  button, which then has a row of its own. */
+function oneField({ go, more, ...about }, work) {
+  const [label, field] = labelled(about);
   const send = el('button', { class: 'btn primary', type: 'submit' }, go), error = el('p', { class: 'error', role: 'alert' });
   error.hidden = true;
-  const form = el('form', { class: 'stack' }, el('label', { class: quiet ? 'sr' : 'small muted', for: id }, label), el('div', { class: 'row' }, field, send), error);
+  const form = el('form', { class: 'stack' }, label, more ? [field, more, el('div', { class: 'row' }, send)] : el('div', { class: 'row' }, field, send), error);
   form.noValidate = true;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -208,15 +225,15 @@ function oneField({ label, go, attrs, value = '', tag = 'input', quiet = false }
   });
   return form;
 }
-function copyable(words) {
-  const box = el('pre', { class: 'cmd', tabindex: '0' }, words);
+function copyable(words, cls = 'cmd', look = 'btn primary') {
+  const box = el('pre', { class: cls, tabindex: '0' }, words);
   const copy = button('Copy', async () => {
     try { await navigator.clipboard.writeText(words); copy.textContent = 'Copied'; } catch (error) {
       getSelection().selectAllChildren(box);
       copy.textContent = 'Selected. Press Command-C';
     }
     setTimeout(() => { copy.textContent = 'Copy'; }, 2500);
-  }, 'btn primary');
+  }, look);
   return [box, el('div', { class: 'row' }, copy)];
 }
 
@@ -262,9 +279,10 @@ async function loadMe() {
 async function loadProject() {
   const epoch = now.epoch;
   if (!now.project) return;
-  const [info, people, turns] = await Promise.all([api(about('/api/main')), api(about('/api/agents')), api(about('/api/main/turns'))]);
+  const [info, people, turns, board, invites] = await Promise.all([api(about('/api/main')), api(about('/api/agents')), api(about('/api/main/turns')), api(about('/api/board')),
+    leads() ? api(about('/api/invites')) : []]);
   if (epoch !== now.epoch) return;
-  now.info = info; now.people = list(people); now.turns = list(turns.turns);
+  now.info = info; now.people = list(people); now.turns = list(turns.turns); now.board = board; now.invites = list(invites);
 }
 async function refresh() {
   try {
@@ -276,7 +294,8 @@ async function refresh() {
 }
 async function open(project) {
   now.epoch += 1;
-  Object.assign(now, { project, info: null, people: [], turns: [] });
+  Object.assign(now, { project, info: null, people: [], turns: [], invites: [], board: {} });
+  $('on-rest').open = false;
   keep('hub-project', project);
   await refresh();
 }
@@ -300,7 +319,8 @@ function draw() {
     put($('project'), now.projects.map((p) => el('option', { value: p.id }, text(p.id, 64))));
     $('project').value = now.project;
   }
-  drawGoal(); drawPeople(); drawNext(); drawTurns();
+  if (changed('first', has)) put($('first-form'), has ? '' : [projectForm(), drawer('Start projects from Claude Code', async () => starterPart())]);
+  drawGoal(); drawPeople(); drawNext(); drawInvites(); drawTurns(); drawBoard(); drawLessons();
   $('ask-go').disabled = now.sending || working();
 }
 
@@ -339,26 +359,31 @@ function drawPeople() {
 // The one thing worth doing next, if there is one. Never more than one at a time.
 function nextStep() {
   if (!now.info) return '';
-  const set = now.info.settings;
-  if (leads() && now.info.on !== true && set && set.can_keep_key === true) return 'key';
-  if (!myAgent()) return 'agent';
-  if (leads() && now.people.length === 1) return 'invite';
-  return '';
+  const set = now.info.settings, not = skipped();
+  const due = {
+    key: leads() && now.info.on !== true && !!set && set.can_keep_key === true,
+    agent: !myAgent(),
+    invite: leads() && now.people.length === 1,
+    auto: !!myAgent() && now.people.length > 1,
+  };
+  return Object.keys(due).find((step) => due[step] && !not.includes(skipName(step))) || '';
 }
-/** Steps I said "not now" to, in this browser. They stay in Settings. */
+const AUTO = 'auto'; // set up once for this computer, whatever the project
+const skipName = (step) => step === AUTO ? AUTO : now.project + ' ' + step;
+/** Steps I said "not now" to, in this browser. They stay in Settings, and the next one takes their place. */
 function skipped() {
   try { const kept = JSON.parse(localStorage.getItem('hub-skipped')); return Array.isArray(kept) ? kept : []; } catch (error) { return []; }
 }
 function drawNext() {
-  const step = nextStep(), hide = !step || skipped().includes(now.project + ' ' + step);
-  $('next').hidden = hide;
-  if (hide) { drawn.delete('next'); return; }
+  const step = nextStep();
+  $('next').hidden = !step;
+  if (!step) { drawn.delete('next'); return; }
   if (!changed('next', now.project, step)) return;
-  const skip = button('Not now', () => {
-    try { localStorage.setItem('hub-skipped', JSON.stringify([...skipped(), now.project + ' ' + step].slice(-100))); } catch (error) { /* asked again, then */ }
-    $('next').hidden = true;
+  const skip = button(step === AUTO ? 'Done, or not now' : 'Not now', () => {
+    try { localStorage.setItem('hub-skipped', JSON.stringify([...skipped(), skipName(step)].slice(-100))); } catch (error) { $('next').hidden = true; return; }   // asked again, then
+    drawNext();
   }, 'link');
-  const parts = { key: keyPart, agent: agentPart, invite: invitePart }[step]();
+  const parts = { key: keyPart, agent: agentPart, invite: invitePart, auto: autoPart }[step]();
   put($('next'), parts, el('div', { class: 'row' }, skip));
 }
 
@@ -384,7 +409,7 @@ function agentPart() {
     try {
       const code = (await api('/api/connect-code', { project })).code;
       if (typeof code !== 'string' || !CODE_OK.test(code)) throw new Error('The hub sent a code this page cannot use.');
-      put(box, el('p', {}, 'Open the Terminal app on your Mac, paste this and press Return:'), copyable('curl -fsSL ' + HUB + '/install | sh -s ' + code),
+      put(box, el('p', {}, 'Open the Terminal app on your Mac, paste this and press Return:'), copyable('curl -fsSL ' + HUB + '/install | sh -s -- ' + code),
         el('p', { class: 'small muted' }, 'It works once, for 15 minutes. If a window opens, choose the project folder. This page notices when you are connected.'));
     } catch (problem) { error.textContent = problem.message; make.disabled = false; }
   }, 'btn primary');
@@ -396,18 +421,65 @@ function agentPart() {
     box,
   ];
 }
+function autoPart() {
+  return [
+    el('h2', { class: 'h2' }, 'Let your coding agent check by itself'),
+    el('p', { class: 'small muted' }, 'Before it starts something new in this folder, it asks your teammates’ agents, and tells you only if someone is already on it, or if it could not ask. '
+      + 'They get one sentence it writes about the work, not your message. Paste this in Terminal:'),
+    copyable('~/.local/bin/pingless auto on'),
+  ];
+}
+/** One message that joins one person: they paste it into their coding agent. */
 function invitePart() {
-  const box = el('div', { class: 'stack' }), project = now.project, error = el('p', { class: 'error', role: 'alert' });
-  const make = button('Make an invite link', async () => {
+  const box = el('div', { class: 'stack written' }), project = now.project;
+  box.again = () => { box.invite = ''; put(box, form()); };
+  // On a hub with passwords this is what they will be called here, so it is needed. Tailscale knows who they are.
+  const form = () => oneField({ label: BY_TAILSCALE ? 'Who is it for? (optional)' : 'Their name', go: 'Write the invite', attrs: { type: 'text', maxlength: '60' } }, async (whom) => {
+    if (!BY_TAILSCALE && !whom.trim()) throw new Error('Type their name first.');
+    const made = await api('/api/invites', { project, for: whom.trim() });
+    put(box, made.first ? el('p', {}, text(made.first)) : '', el('p', {}, 'Send this to them:'), copyable(block(made.message, 6000), 'cmd letter'),
+      el('details', {}, el('summary', { class: 'small' }, 'Or a link that opens in their browser'), el('div', { class: 'stack' }, copyable(text(made.link, 500), 'cmd', 'btn'))),
+      el('div', { class: 'row' }, button('Invite someone else', box.again, 'link')));
+    box.invite = made.id;
+    await refresh();
+  });
+  box.again();
+  return [el('h2', { class: 'h2' }, 'Invite a teammate'), box, el('div', { class: 'invites' }, invitesList())];
+}
+/** The invites nobody has used yet. */
+function invitesList() {
+  if (!now.invites.length) return '';
+  return [el('p', { class: 'small muted' }, 'Not used yet'), el('ul', {}, now.invites.map((i) => el('li', { class: 'row' },
+    el('span', { class: 'said' }, text(i.for, 60) || 'Someone'), el('span', { class: 'small muted' }, 'until ' + when(i.expires)),
+    sure('Cancel', 'Cancel this invite?', async () => {
+      await api('/api/invites/' + encodeURIComponent(now.project) + '/' + encodeURIComponent(i.id), undefined, 'DELETE');
+      for (const box of document.querySelectorAll('.written')) if (box.invite === i.id) box.again();   // its message is no use now
+      await refresh();
+    }))))];
+}
+function drawInvites() {
+  if (changed('invites', now.project, now.invites)) for (const box of document.querySelectorAll('.invites')) put(box, invitesList());
+}
+
+/** The line that connects Claude Code. It replaces an earlier connection, and works in every folder. */
+async function connectLine(label, manage) {
+  const token = text((await api('/api/tokens', manage ? { label, manage } : { label })).token, 300);
+  return copyable('claude mcp remove pingless 2>/dev/null; claude mcp add --scope user --transport http pingless ' + HUB + "/mcp --header 'Authorization: Bearer " + token + "'");
+}
+const ONCE = 'For Claude Code, paste this in Terminal. It holds a private token, shown only once.';
+/** For someone with no project yet: connect a coding agent that may start one. */
+function starterPart() {
+  const box = el('div', { class: 'stack' }), error = el('p', { class: 'error', role: 'alert' });
+  const make = button('Connect Claude Code', async () => {
     make.disabled = true;
     error.textContent = '';
     try {
-      const link = text((await api('/api/invites', { project })).link, 500);
-      put(box, copyable(link), el('p', { class: 'small muted' }, 'It works for one person. ' + (BY_TAILSCALE ? 'They need Tailscale, with this hub shared with them.' : '')));
+      put(box, el('p', { class: 'small muted' }, ONCE), await connectLine('claude-code', true),
+        el('p', {}, 'Then open Claude Code and say what you want: “Create a Pingless project acme-pilot. The goal is … Invite Ben.”'));
     } catch (problem) { error.textContent = problem.message; make.disabled = false; }
-  }, 'btn primary');
-  put(box, el('div', { class: 'row' }, make), error);
-  return [el('h2', { class: 'h2' }, 'Invite a teammate'), box];
+  });
+  put(box, el('p', { class: 'small muted' }, 'It can then start a project and write the invites, when you ask it to.'), el('div', { class: 'row' }, make), error);
+  return box;
 }
 
 // ------------------------------------------------------------ questions
@@ -455,6 +527,37 @@ function drawTurns() {
   if (changed('past', now.project, past)) {
     put($('past-list'), past.map((t) => el('details', { class: 'old' }, el('summary', { class: 'said' }, text(t.question, 500)), el('div', { class: 'stack' }, answerNodes(t)))));
   }
+}
+
+/** What each person has started, from the shared list. The hub sends the newest first. */
+function drawBoard() {
+  const open = list(now.board.open);
+  if (!changed('board', now.project, now.me, open)) return;
+  const line = (n) => {
+    const name = text(n.by, 64), since = when(n.at);
+    return el('li', {}, el('p', {}, el('span', { class: 'said' }, name === now.me ? 'You' : cap(name)), ' · ', el('span', { class: 'said' }, text(n.what, 140))),
+      el('p', { class: 'small muted' }, [since ? 'since ' + since : '', n.quiet === true ? 'may have stopped' : ''].filter(Boolean).join(' · ')));
+  };
+  $('on').hidden = !open.length;
+  put($('on-list'), open.slice(0, FEW).map(line));
+  put($('on-older'), open.slice(FEW).map(line));
+  $('on-rest').hidden = open.length <= FEW;
+  $('on-more').textContent = open.length - FEW + ' more';
+}
+
+function drawLessons() {
+  const learned = list(now.board.learned);
+  if (!changed('lessons', now.project, now.me, learned)) return;
+  $('lessons').hidden = !learned.length;
+  $('lessons-head').textContent = 'What we learned (' + learned.length + ')';
+  put($('lessons-list'), learned.map((n) => {
+    const name = text(n.by, 64), project = now.project;
+    return el('li', {}, el('p', {}, el('span', { class: 'said' }, text(n.learned, 300))),
+      el('p', { class: 'small muted' }, el('span', { class: 'said' }, name === now.me ? 'You' : cap(name)), ' · ', el('span', { class: 'said' }, text(n.what, 140)), ' · ' + when(n.ended)),
+      n.id ? el('div', { class: 'row' }, sure('Remove', 'Remove for good?', async () => {
+        await api('/api/board/' + encodeURIComponent(project) + '/' + encodeURIComponent(n.id), undefined, 'DELETE'); await refresh();
+      })) : null);
+  }));
 }
 
 let watching = 0;
@@ -520,9 +623,9 @@ function drawer(title, fill) {
 }
 
 function projectForm() {
-  return oneField({ label: 'Short name, such as acme-pilot', go: 'Create', attrs: { type: 'text', maxlength: '32', placeholder: 'acme-pilot', autocapitalize: 'none', spellcheck: 'false' } }, async (raw) => {
-    const id = raw.trim().toLowerCase().replace(/\s+/g, '-');
-    const made = await api('/api/projects', { id });
+  const [goalLabel, goal] = labelled({ label: 'What is it trying to do? One or two sentences (optional)', tag: 'textarea', attrs: { rows: '2', maxlength: '600' } });
+  return oneField({ label: 'Short name, such as acme-pilot', go: 'Create', more: [goalLabel, goal], attrs: { type: 'text', maxlength: '32', placeholder: 'acme-pilot', autocapitalize: 'none', spellcheck: 'false' } }, async (raw) => {
+    const made = await api('/api/projects', { id: raw, goal: goal.value.trim() });
     if ($('settings').open) $('settings').close();
     await open(text(made.id, 64));
   });
@@ -537,17 +640,20 @@ function folderPart() {
       return asked.length ? el('ul', {}, asked.map((e) => el('li', { class: 'source' }, el('p', { class: 'muted' }, cap(text(e.asker, 64)) + ' · ' + when(e.time)), el('p', { class: 'said' }, text(e.question, 500)))))
         : el('p', { class: 'muted small' }, 'Nothing yet.');
     }),
+    drawer('Let your coding agent check by itself', async () => [autoPart().slice(1),
+      el('p', { class: 'small muted' }, 'To turn it off:'), copyable('~/.local/bin/pingless auto off')]),
     drawer('Use another folder, or stop', async () => [
       el('p', { class: 'small muted' }, 'To stop, paste this in Terminal. Your files are not touched.'), copyable('~/.local/bin/pingless remove ' + now.project), agentPart(),
     ]));
 }
 function peoplePart() {
   const others = now.people.filter((p) => p.member !== now.me);
-  return part('', invitePart(), others.length ? el('ul', {}, others.map((p) => el('li', { class: 'row' }, el('span', { class: 'said' }, cap(text(p.member, 64))),
-    sure('Remove', 'Remove for good?', async () => {
+  const again = now.invites.length ? 'Remove for good? Open invites end too' : 'Remove for good?';
+  return part('', invitePart(), others.length ? [el('p', { class: 'small muted' }, 'On this project'), el('ul', {}, others.map((p) => el('li', { class: 'row' }, el('span', { class: 'said' }, cap(text(p.member, 64))),
+    sure('Remove', again, async () => {
       await api('/api/projects/' + encodeURIComponent(now.project) + '/members/' + encodeURIComponent(p.member), undefined, 'DELETE');
       await refresh(); drawSettings();
-    })))) : '');
+    }))))] : '');
 }
 function keySettings() {
   const set = now.info.settings || {}, key = set.key || {};
@@ -581,15 +687,18 @@ function advanced() {
           await api('/api/main/decisions/' + encodeURIComponent(project) + '/' + encodeURIComponent(d.id), undefined, 'DELETE');
           await refresh(); drawSettings(true);
         })))))));
+    const warned = Number(now.board.warned) || 0;
+    if (warned) kids.append(part('', el('p', { class: 'small muted' }, 'Coding agents got ' + many(warned, 'warning') + ' about overlapping work, and '
+      + (Number(now.board.changed) || 'none') + ' changed what someone did.')));
   }
-  const made = el('div', { class: 'stack' });
-  kids.append(part('', oneField({ label: 'Ask from your coding agent (MCP). Name this connection', go: 'Connect', value: 'claude-code', attrs: { type: 'text', maxlength: '60' } }, async (label) => {
-    const token = text((await api('/api/tokens', { label: label.trim() })).token, 300);
-    put(made, el('p', { class: 'small muted' }, 'For Claude Code, paste this in Terminal. It holds a private token, shown only once.'),
-      copyable('claude mcp add --transport http hub ' + HUB + "/mcp --header 'Authorization: Bearer " + token + "'"));
+  const made = el('div', { class: 'stack' }), may = el('input', { type: 'checkbox' });
+  kids.append(part('', oneField({ label: 'Connect your coding agent (MCP). Name this connection', go: 'Connect', value: 'claude-code', attrs: { type: 'text', maxlength: '60' },
+    more: el('label', { class: 'tick' }, may, 'It may also start projects and invite people, when I ask') }, async (label) => {
+    put(made, el('p', { class: 'small muted' }, ONCE), await connectLine(label.trim(), may.checked));
   }), made, drawer('Connections you made', async () => {
     const tokens = list(await api('/api/tokens'));
     return tokens.length ? el('ul', {}, tokens.map((t) => el('li', { class: 'row' }, el('span', { class: 'said' }, text(t.label, 100)),
+      t.manage === true ? el('span', { class: 'small muted' }, 'may start projects') : '',
       sure('Remove', 'Remove for good?', async () => { await api('/api/tokens/' + encodeURIComponent(t.id), undefined, 'DELETE'); drawSettings(true); }))))
       : el('p', { class: 'muted small' }, 'None.');
   })));
@@ -609,7 +718,7 @@ function drawSettings(keepOpen = false) {
   const more = advanced();
   more.open = keepOpen;
   put($('parts'),
-    leads() ? peoplePart() : '', folderPart(), leads() ? keySettings() : '', part('New project', projectForm()), more,
+    leads() ? peoplePart() : '', folderPart(), leads() ? keySettings() : '', part('', drawer('Start a new project', async () => projectForm())), more,
     BY_TAILSCALE ? '' : part('', el('div', { class: 'row' }, button('Sign out ' + now.me, async () => {
       try { await api('/api/signout', {}); } catch (error) { /* signed out either way as far as this page goes */ }
       location.replace('/signin');
@@ -623,7 +732,6 @@ $('project').addEventListener('change', () => open($('project').value));
 
 // ------------------------------------------------------------ begin
 
-put($('first-form'), projectForm());
 refresh().then(watch);
 setInterval(() => { if (!document.hidden && !now.sending && !working()) refresh(); }, 6000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().then(watch); });
