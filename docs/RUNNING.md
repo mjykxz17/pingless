@@ -211,8 +211,17 @@ if nothing was found.
 ## What keeps it safe
 
 - **An agent reads one folder and changes nothing.** Files such as `.env`, keys and
-  anything under `secrets/` are never opened. Lines that look like a password
-  or key are never quoted. The hub checks again on arrival.
+  anything under `secrets/` are never opened. Lines that look like a password,
+  a key or an access code are never quoted, nor is what stands under a heading, a
+  sheet or a column called "Passwords" or "Door codes". The hub checks again on
+  arrival. This is a careful guess, not a promise: a word that nothing marks as a
+  password looks like any other word.
+- **Word, Excel, PowerPoint and PDF files are read too**, each in a separate
+  process that can open no file and no connection. Hidden sheets, rows, columns
+  and slides, speaker notes, comments and deleted text are left out. Scanned pages,
+  files with a password, older formats such as `.doc`, and files that are only in
+  the cloud are not read. Text that is only covered up is still text in the file
+  and is read: under a black box, white on white, or beside the slide.
 - **Same project only.** "No such project", "not on it" and "no such person"
   get one identical reply.
 - **A line in someone's file cannot steer it.** Who is asked is settled before
@@ -230,18 +239,20 @@ if nothing was found.
   tokens and agent keys as SHA-256; model keys encrypted.
 
 **Before you connect a folder, look through it.** The agent knows the usual
-shapes of keys and passwords. It cannot tell that a sentence is confidential,
-so an access code written into ordinary notes can be quoted. A written answer
-can also be wrong: the sources are there to be read.
+shapes of keys, passwords and access codes, also in ordinary sentences and
+tables. It cannot tell that a sentence is confidential: a salary or a client's
+name is quoted like anything else. A written answer can also be wrong: the
+sources are there to be read.
 
 ## In this repository
 
 | Path | What it is |
 |---|---|
 | `docs/PROTOCOL.md` | The messages between agents and the hub, and the rules both keep. |
-| `agent/` | The agent (Rust). `auto.rs` turns the automatic check on and off. `filter.rs` is what it never reads or sends, `search.rs` how it finds answers, `link.rs` its line to the hub. |
+| `agent/` | The agent (Rust). `auto.rs` turns the automatic check on and off. `filter.rs` is what it never reads or sends, `search.rs` how it finds answers, `office.rs` how it reads documents, `link.rs` its line to the hub. |
 | `hub/hub.py` | The hub (Python): who is calling, and every route. |
 | `hub/live.py` | Passing questions on, checking answers, saved answers, limits. |
+| `hub/rules.py`, `secret_lines.json` | The hub's own check for secrets; examples that it and `filter.rs` must judge alike. |
 | `hub/board.py`, `work.py` | The shared list; what a check makes of it. |
 | `hub/main_agent.py`, `vault.py` | The main agent; its keys and spending. |
 | `hub/mcp_door.py` | The way in for coding agents. |

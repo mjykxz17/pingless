@@ -23,10 +23,15 @@
 //! An ignore file is read the way any other file is (`Rules`): the library
 //! that walks the folder is told to open nothing by itself.
 //!
+//! Word, Excel, PowerPoint and PDF files are read too, as lines of text
+//! (office.rs). That takes longer, so their text is remembered between
+//! questions, and the time one question may spend on new ones is limited.
+//!
 //! A question is only ever tried against lines that may be quoted. What is
 //! held back or refused has no say in the answer, not even as a count.
 
-use crate::filter;
+use crate::filter::Layout;
+use crate::{filter, office};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{DirEntry, Match, WalkBuilder};
@@ -38,7 +43,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -77,14 +83,38 @@ pub struct Limits {
     pub entries: usize,
     /// Bytes of ignore files read.
     pub rules: u64,
+    /// Time spent on office files that are not remembered yet. An answer has to
+    /// be back at the hub in 20 seconds, and a model may take 10 of them.
+    pub office: Duration,
+    /// Time for one office file. A slow one is finished in the background, so that it
+    /// cannot keep the others from being read.
+    pub office_each: Duration,
 }
 
-pub const LIMITS: Limits = Limits { files: 2_000, bytes: 16 * 1024 * 1024, entries: 20_000, rules: 1024 * 1024 };
+pub const LIMITS: Limits =
+    Limits { files: 2_000, bytes: 16 * 1024 * 1024, entries: 20_000, rules: 1024 * 1024, office: Duration::from_secs(5), office_each: Duration::from_secs(2) };
+
+/// Office files read at the same time.
+const OFFICE_READERS: usize = 3;
+/// More than the box gives any file, so that one that runs out of it is not tried again.
+const ALL_THE_TIME: Duration = Duration::from_secs(12);
+/// Text of office files that is remembered between questions.
+const MAX_REMEMBERED_BYTES: usize = 64 * 1024 * 1024;
+/// Longest place that is sent, such as `sheet "Costs", row 12`.
+const MAX_PLACE_CHARS: usize = 80;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
-    File { path: String, line: usize, modified: String, excerpt: String },
+    File {
+        path: String,
+        line: usize,
+        /// Where in an office file, in words: its lines have no numbers anyone could look up.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+        modified: String,
+        excerpt: String,
+    },
     Commit { sha: String, date: String, subject: String, dead_end: bool },
 }
 
@@ -126,7 +156,59 @@ pub struct Survey {
 struct TextFile {
     relative: String,
     modified: u64,
-    text: String,
+    text: Arc<str>,
+    /// For an office file, where its lines stand; empty for a text file.
+    places: Arc<[Place]>,
+}
+
+/// A stretch of an office file's text.
+#[derive(Clone)]
+struct Place {
+    /// Index of its first line.
+    from: usize,
+    /// In words, made plain, and empty if they look like they hold a secret.
+    name: Arc<str>,
+    /// In a sheet, the number of its first row. Rows that follow on each other are one stretch.
+    row: Option<usize>,
+    /// In a sheet, the line with its first row, which says what the columns are.
+    heading: Option<usize>,
+}
+
+impl Place {
+    /// Where a line of this stretch stands, in words.
+    fn of(&self, line: usize) -> String {
+        match self.row {
+            Some(row) if !self.name.is_empty() => format!("{}, row {}", self.name, row + line - self.from),
+            _ => self.name.to_string(),
+        }
+    }
+}
+
+impl TextFile {
+    /// Which of its lines may never be quoted.
+    fn held_back(&self, lines: &[&str]) -> Vec<bool> {
+        let path = Path::new(&self.relative);
+        let layout = match office::Kind::of(path) {
+            Some(office::Kind::Pdf) => Layout::Pdf,
+            Some(office::Kind::Sheet) => Layout::Sheet,
+            Some(_) => Layout::Prose,
+            None => match path.extension().map(|end| end.to_string_lossy().to_lowercase()).as_deref() {
+                None | Some("md" | "markdown" | "txt" | "text" | "rst" | "adoc" | "org" | "tex" | "log") => Layout::Prose,
+                Some("csv" | "tsv") => Layout::Sheet,
+                Some(_) => Layout::Code,
+            },
+        };
+        let file = path.file_stem().map(|name| name.to_string_lossy().replace('-', " ")).unwrap_or_default();
+        filter::held_back(lines, layout, |line| {
+            let sheet = self.place(line).filter(|place| place.heading == Some(line));
+            let sheet = sheet.map(|place| place.name.trim_start_matches("sheet ").to_string());
+            if line == 0 || sheet.is_some() { std::iter::once(file.clone()).chain(sheet).collect() } else { Vec::new() }
+        })
+    }
+
+    fn place(&self, line: usize) -> Option<&Place> {
+        self.places.partition_point(|place| place.from <= line).checked_sub(1).map(|index| &self.places[index])
+    }
 }
 
 /// One look at the folder.
@@ -366,17 +448,38 @@ fn has_another_name(meta: &fs::Metadata) -> bool {
     return false;
 }
 
+/// True when the file's contents are not on this machine yet (OneDrive, iCloud): reading it would fetch them.
+fn is_elsewhere(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    return std::os::macos::fs::MetadataExt::st_flags(meta) & 0x4000_0000 != 0; // SF_DATALESS
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// A file below the folder, opened, if it is an ordinary file of at most `most` bytes.
+fn open_to_read(root: &Path, relative: &Path, most: u64) -> io::Result<(File, fs::Metadata)> {
+    let file = open_inside(root, relative)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || has_another_name(&meta) || is_elsewhere(&meta) || meta.len() > most {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, meta))
+}
+
+fn modified(meta: &fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs())
+}
+
 /// The text of one file of at most `most` bytes, and when it last changed.
 /// The error says only whether the file is missing or must not be read. Every
 /// check is made on the open file, not on its name, so the file that was
 /// checked is the file that is read.
 fn read_text(root: &Path, relative: &Path, most: u64) -> io::Result<(String, u64)> {
     let refused = || io::Error::from(io::ErrorKind::InvalidData);
-    let file = open_inside(root, relative)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || has_another_name(&meta) || meta.len() > most {
-        return Err(refused());
-    }
+    let (file, meta) = open_to_read(root, relative, most)?;
     // The size was checked, but a file can grow while it is being read.
     let mut file = file.take(most + 1);
     let mut bytes = Vec::new();
@@ -388,18 +491,188 @@ fn read_text(root: &Path, relative: &Path, most: u64) -> io::Result<(String, u64
     if bytes.len() as u64 > most {
         return Err(refused());
     }
-    let modified =
-        meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
     // Made plain here, once, so that nothing after this point (the secret
     // check, an excerpt, a model) ever holds a control character from a file.
-    Ok((filter::plain(&String::from_utf8_lossy(&bytes)), modified))
+    Ok((filter::plain(&String::from_utf8_lossy(&bytes)), modified(&meta)))
+}
+
+// ------------------------------------- office files
+
+type OfficeText = (Arc<str>, Arc<[Place]>);
+
+/// Which file it is and which state of it, so that a changed or replaced file is read again.
+#[derive(PartialEq, Clone, Copy)]
+struct Stamp {
+    size: u64,
+    changed: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    on_disk: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Stamp {
+            size: meta.len(),
+            changed: meta.modified().ok(),
+            #[cfg(unix)]
+            on_disk: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// What office files said when they were last read; `None` for one that cannot be read.
+#[derive(Default)]
+struct Remembered {
+    files: HashMap<PathBuf, (Stamp, Option<OfficeText>)>,
+    bytes: usize,
+}
+
+static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
+
+impl Remembered {
+    fn keep(&mut self, path: PathBuf, stamp: Stamp, text: Option<OfficeText>) {
+        let size = |text: &Option<OfficeText>| {
+            // A name is counted with every place that has it, which is more than it takes.
+            text.as_ref().map_or(0, |(text, places)| text.len() + places.iter().map(|place| size_of::<Place>() + place.name.len()).sum::<usize>())
+        };
+        self.bytes += size(&text);
+        if let Some((_, old)) = self.files.insert(path, (stamp, text)) {
+            self.bytes -= size(&old);
+        }
+        if self.bytes > MAX_REMEMBERED_BYTES || self.files.len() > 4 * LIMITS.files {
+            *self = Self::default(); // starting over is rare, and costs only time
+        }
+    }
+}
+
+/// What the reader found, as lines under the same rules as any other text.
+fn as_text(parts: Vec<office::Part>) -> OfficeText {
+    let (mut text, mut places, mut at, mut heading) = (String::new(), Vec::<Place>::new(), 0, None);
+    for part in parts {
+        // Rows of a sheet come one by one: `sheet "Costs", row 12`.
+        let row = part.place.rsplit_once(", row ").filter(|_| part.place.starts_with("sheet "));
+        let (place, row) = match row.and_then(|(sheet, row)| Some((sheet, row.parse().ok()?))) {
+            Some((sheet, row)) => (sheet, Some(row)),
+            None => (part.place.as_str(), None),
+        };
+        // An empty line keeps a table on one page or sheet apart from the next, and so
+        // do empty rows between two tables on one sheet.
+        let follows = !part.starts && places.last().is_some_and(|last| row.is_some() && last.row.map(|first| first + at - last.from) == row);
+        if at > 0 && (part.starts || row.is_some() && !follows) {
+            text.push('\n');
+            at += 1;
+        }
+        if part.starts {
+            heading = row.map(|_| at);
+        }
+        if !follows {
+            let name = match places.last().filter(|_| row.is_some() && !part.starts) {
+                Some(last) => Arc::clone(&last.name),
+                None => {
+                    // Room is left for the number of a row.
+                    let most = MAX_PLACE_CHARS - if row.is_some() { 14 } else { 1 };
+                    let name = cut(&filter::plain(place).replace('\n', " "), most);
+                    if filter::find_secret(&name).is_some() { "".into() } else { name.into() }
+                }
+            };
+            places.push(Place { from: at, name, row, heading });
+        }
+        for line in part.lines {
+            text.push_str(&filter::plain(&line).replace('\n', " "));
+            text.push('\n');
+            at += 1;
+        }
+    }
+    (text.into(), places.into())
+}
+
+/// The text of one office file and when it last changed, from memory if it has not changed since.
+fn read_office(root: &Path, relative: &Path, kind: office::Kind, until: Instant) -> Result<(OfficeText, u64), office::Unread> {
+    let (file, meta) = open_to_read(root, relative, office::MAX_FILE_BYTES).map_err(|_| office::Unread::Never)?;
+    let (path, stamp) = (root.join(relative), Stamp::of(&meta));
+    let known = locked(&REMEMBERED).files.get(&path).filter(|(seen, _)| *seen == stamp).map(|(_, text)| text.clone());
+    let text = match known {
+        Some(text) => text,
+        None => {
+            let text = match office::read(kind, file, until.saturating_duration_since(Instant::now())) {
+                Ok(parts) => Some(as_text(parts)),
+                Err(office::Unread::Never) => None,
+                Err(office::Unread::NotYet) => return Err(office::Unread::NotYet),
+            };
+            locked(&REMEMBERED).keep(path, stamp, text.clone());
+            text
+        }
+    };
+    text.map(|text| (text, modified(&meta))).ok_or(office::Unread::Never)
+}
+
+/// Reads the office files of one look, a few at a time. In place of each path, its text;
+/// true if the time ran out before the last one.
+fn office_files(root: &Path, wanted: &[(usize, PathBuf, office::Kind)], limits: &Limits) -> (Vec<(usize, TextFile)>, bool) {
+    let until = Instant::now() + limits.office;
+    let (next, late) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let found = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..OFFICE_READERS.min(wanted.len()) {
+            scope.spawn(|| {
+                while let Some((slot, relative, kind)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match read_office(root, relative, *kind, until.min(Instant::now() + limits.office_each)) {
+                        Ok(((text, places), modified)) => {
+                            let file = TextFile { relative: sendable(relative), modified, text, places };
+                            locked(&found).push((*slot, file));
+                        }
+                        Err(office::Unread::NotYet) => locked(&late).push((root.to_path_buf(), relative.clone(), *kind)),
+                        Err(office::Unread::Never) => {}
+                    }
+                }
+            });
+        }
+    });
+    let late = std::mem::take(&mut *locked(&late));
+    let any_late = !late.is_empty();
+    read_later(late);
+    (found.into_inner().unwrap_or_else(|broken| broken.into_inner()), any_late)
+}
+
+type Waiting = Vec<(PathBuf, PathBuf, office::Kind)>;
+
+/// Finishes slow office files in the background, one at a time, for the next question.
+fn read_later(files: Waiting) {
+    /// What waits, and whether a thread is at work on it.
+    static LATER: Mutex<(Waiting, bool)> = Mutex::new((Vec::new(), false));
+    let mut later = locked(&LATER);
+    for file in files {
+        if !later.0.contains(&file) {
+            later.0.push(file);
+        }
+    }
+    if later.0.is_empty() || std::mem::replace(&mut later.1, true) {
+        return;
+    }
+    thread::spawn(|| loop {
+        let next = {
+            let mut later = locked(&LATER);
+            later.1 = !later.0.is_empty();
+            later.0.pop()
+        };
+        let Some((root, relative, kind)) = next else { break };
+        let _ = read_office(&root, &relative, kind, Instant::now() + ALL_THE_TIME);
+    });
+}
+
+/// Reads every office file once, without hurry, so that the first question does not have to wait for them.
+pub fn read_ahead(root: &Path, skip: &[String], within: Duration) {
+    text_files(root, skip, &Limits { office: within, office_each: ALL_THE_TIME, ..LIMITS });
 }
 
 /// Every readable text file under the folder, after the leave-out filter, and
 /// whether a limit stopped the look before the end of the folder.
 fn text_files(root: &Path, skip: &[String], limits: &Limits) -> Look {
     let rules = Arc::new(Mutex::new(Rules::new(root, limits.rules)));
-    let mut files = Vec::new();
+    let mut files: Vec<Option<TextFile>> = Vec::new();
+    let mut wanted = Vec::new();
     let (mut looked_at, mut bytes, mut full) = (0, 0, false);
     for entry in entries(root, skip, Some(Arc::clone(&rules)), limits.entries) {
         looked_at += 1;
@@ -415,10 +688,30 @@ fn text_files(root: &Path, skip: &[String], limits: &Limits) -> Look {
             full = true;
             break;
         }
+        if let Some(kind) = office::Kind::of(&relative) {
+            wanted.push((files.len(), relative, kind, entry.metadata().map_or(0, |meta| meta.len())));
+            files.push(None); // its place in the order, filled in below
+            continue;
+        }
         let Ok((text, modified)) = read_text(root, &relative, MAX_FILE_BYTES) else { continue };
         bytes += text.len() as u64;
-        files.push(TextFile { relative: sendable(&relative), modified, text });
+        files.push(Some(TextFile { relative: sendable(&relative), modified, text: text.into(), places: Arc::new([]) }));
     }
+    // Small files first: they are the quick ones.
+    wanted.sort_by_key(|(_, _, _, size)| *size);
+    let wanted: Vec<_> = wanted.into_iter().map(|(slot, relative, kind, _)| (slot, relative, kind)).collect();
+    let (found, late) = office_files(root, &wanted, limits);
+    full |= late;
+    for (slot, file) in found {
+        bytes += file.text.len() as u64;
+        // They come out of memory, so they may take the look over the limit once more.
+        if bytes < 2 * limits.bytes {
+            files[slot] = Some(file);
+        } else {
+            full = true;
+        }
+    }
+    let files = files.into_iter().flatten().collect();
     let rules = locked(&rules);
     Look { files, cut_short: full || rules.spent || looked_at >= limits.entries, unread_folders: rules.unread }
 }
@@ -429,7 +722,7 @@ pub fn survey(root: &Path, skip: &[String]) -> Survey {
         .iter()
         .map(|file| {
             let lines: Vec<&str> = file.text.lines().collect();
-            filter::held_back(&lines).into_iter().filter(|held| *held).count()
+            file.held_back(&lines).into_iter().filter(|held| *held).count()
         })
         .sum();
     // Count refused files even when git ignores them (a .env usually is).
@@ -490,39 +783,95 @@ fn clip(text: &str) -> String {
     cut(text.trim(), EXCERPT_CHARS)
 }
 
-/// The matching line with one line either side, minus anything held back.
-fn excerpt(lines: &[&str], held: &[bool], index: usize) -> String {
-    let from = index.saturating_sub(1);
-    let to = (index + 1).min(lines.len() - 1);
-    let kept: Vec<&str> =
-        (from..=to).filter(|i| !held[*i]).map(|i| lines[i].trim()).filter(|line| !line.is_empty()).collect();
+/// A line cut down to the stretch around the first of the words, if it is too long to
+/// quote whole: a paragraph in a document is one line.
+fn clip_around(line: &str, words: &[String]) -> String {
+    let line = line.trim();
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= EXCERPT_CHARS {
+        return line.to_string();
+    }
+    // Lower case can change a text's length, so the place is found character by character.
+    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let at = |word: &String| {
+        let word: Vec<char> = word.chars().collect();
+        lower.windows(word.len().max(1)).position(|part| part == word)
+    };
+    let hit = words.iter().filter_map(at).min().unwrap_or(0);
+    let mut from = hit.saturating_sub(EXCERPT_CHARS / 3).min(chars.len() - EXCERPT_CHARS);
+    if from > 0 {
+        // Start at a word, if one starts soon.
+        from += chars[from..].iter().take(20).position(|c| *c == ' ').map_or(0, |space| space + 1);
+    }
+    let kept: String = chars[from..].iter().collect();
+    format!("{}{}", if from > 0 { "… " } else { "" }, cut(&kept, EXCERPT_CHARS - 2))
+}
+
+/// Whether lines give something away once they sit together, one under the other or as one sentence.
+fn reads_as_secret(lines: &str) -> bool {
+    filter::find_secret(lines).is_some() || filter::find_secret(&lines.replace('\n', " ")).is_some()
+}
+
+/// The matching line with one line either side, minus anything held back. In a sheet it
+/// is the row and, above it, the first row, which says what the columns are.
+fn excerpt(file: &TextFile, lines: &[&str], held: &[bool], index: usize, words: &[String]) -> String {
+    let line = clip_around(lines[index], words);
+    let heading = file.place(index).and_then(|place| place.heading);
+    let around = match heading {
+        Some(heading) if heading < index => vec![heading, index],
+        Some(_) => vec![index],
+        None => (index.saturating_sub(1)..=(index + 1).min(lines.len() - 1)).collect(),
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    for at in around {
+        let text = if at == index { line.as_str() } else { lines[at].trim() };
+        if !held[at] && !text.is_empty() {
+            kept.push(text);
+        }
+    }
     let joined = kept.join("\n");
     // Two harmless lines can read as a secret once they sit together
-    // ("password:" above "hunter3"). Then only the matching line is quoted.
-    if filter::find_secret(&joined).is_some() {
-        return clip(lines[index]);
+    // ("password:" above "hunter3"). Then only the matching line is quoted, and
+    // also when its neighbours would push it out of what is sent.
+    if joined.chars().count() > EXCERPT_CHARS || reads_as_secret(&joined) {
+        return line;
     }
-    clip(&joined)
+    joined
 }
 
 /// A finding in a file, and what a model may read about it: the lines around
 /// it, under the same rule as the excerpt. Held-back lines are gone, and if
 /// what is left reads as a secret once joined, the model gets the excerpt only.
-fn quote(file: &TextFile, lines: &[&str], held: &[bool], index: usize, excerpt: String) -> (Finding, String) {
+fn quote(file: &TextFile, lines: &[&str], held: &[bool], index: usize, words: &[String], excerpt: String) -> (Finding, String) {
     let from = index.saturating_sub(CONTEXT_LINES);
     let to = (index + CONTEXT_LINES).min(lines.len() - 1);
-    let around: Vec<String> =
-        (from..=to).filter(|i| !held[*i]).map(|i| cut(lines[i].trim_end(), EXCERPT_CHARS)).collect();
+    let place = file.place(index);
+    let heading = place.and_then(|place| place.heading).filter(|heading| *heading < from);
+    let around: Vec<String> = heading
+        .into_iter()
+        .chain(from..=to)
+        .filter(|i| !held[*i])
+        .map(|i| if i == index { clip_around(lines[i], words) } else { cut(lines[i].trim_end(), EXCERPT_CHARS) })
+        .collect();
     let around = around.join("\n");
-    let text = if filter::find_secret(&around).is_some() { &excerpt } else { &around };
+    let text = if reads_as_secret(&around) { &excerpt } else { &around };
     let modified = ymd(file.modified);
-    let source = format!("{}, around line {}, last changed {modified}:\n{text}", file.relative, index + 1);
-    (Finding::File { path: file.relative.clone(), line: index + 1, modified, excerpt }, source)
+    let place = place.map(|place| place.of(index)).filter(|name| !name.is_empty());
+    let spot = match &place {
+        Some(place) => place.clone(),
+        None => format!("around line {}", index + 1),
+    };
+    let source = format!("{}, {spot}, last changed {modified}:\n{text}", file.relative);
+    (Finding::File { path: file.relative.clone(), line: index + 1, place, modified, excerpt }, source)
 }
 
 fn ymd(seconds: u64) -> String {
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm), UTC.
-    let z = (seconds / 86_400) as i64 + 719_468;
+    ymd_of((seconds / 86_400) as i64)
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm), UTC.
+pub fn ymd_of(days: i64) -> String {
+    let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);
     let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -759,10 +1108,10 @@ fn recent(files: &[TextFile], history: &[Commit]) -> Vec<(Finding, String)> {
     newest.sort_by(|a, b| b.modified.cmp(&a.modified));
     for file in newest.into_iter().take(4) {
         let lines: Vec<&str> = file.text.lines().collect();
-        let held = filter::held_back(&lines);
+        let held = file.held_back(&lines);
         let first = (0..lines.len()).find(|index| !held[*index] && !lines[*index].trim().is_empty());
         if let Some(index) = first {
-            found.push(quote(file, &lines, &held, index, clip(lines[index])));
+            found.push(quote(file, &lines, &held, index, &[], clip(lines[index])));
         }
     }
     found
@@ -795,7 +1144,7 @@ fn answer_within(root: &Path, skip: &[String], question: &str, limits: &Limits) 
     }
     for file in &files {
         let lines: Vec<&str> = file.text.lines().collect();
-        let held = filter::held_back(&lines);
+        let held = file.held_back(&lines);
         held_back += held.iter().filter(|held| **held).count();
         if words.is_empty() {
             continue;
@@ -805,11 +1154,21 @@ fn answer_within(root: &Path, skip: &[String], question: &str, limits: &Limits) 
         let matching = (0..lines.len())
             .filter(|index| !held[*index])
             .map(|index| (index, hits(&lines[index].to_lowercase(), &words)))
-            .filter(|(_, in_line)| *in_line > 0 && in_line + in_path >= needed);
+            .filter(|(_, in_line)| *in_line > 0)
+            // A row is read together with its headings: "amount paid for the venue" is
+            // answered by the row that says "Venue", not by the one that says "Amount".
+            .map(|(index, in_line)| {
+                let heading = file.place(index).and_then(|place| place.heading).filter(|heading| *heading != index && !held[*heading]);
+                let both = heading.map(|heading| format!("{} {}", lines[heading], lines[index]).to_lowercase());
+                (index, both.map_or(in_line, |both| hits(&both, &words)))
+            })
+            // The name of a sheet or a section counts for the lines in it, as a file's name does.
+            .map(|(index, in_line)| (index, in_line, file.place(index).map_or(0, |place| hits(&place.name.to_lowercase(), &words))))
+            .filter(|(_, in_line, in_place)| in_line + in_place + in_path >= needed);
         // Reversed, so that of equally good lines the first in the file wins.
-        if let Some((index, in_line)) = matching.rev().max_by_key(|(_, in_line)| *in_line) {
-            let quoted = quote(file, &lines, &held, index, excerpt(&lines, &held, index));
-            scored.push((in_line * 2 + in_path, file.modified, quoted));
+        if let Some((index, in_line, in_place)) = matching.rev().max_by_key(|(_, in_line, in_place)| 2 * in_line + in_place) {
+            let quoted = quote(file, &lines, &held, index, &words, excerpt(file, &lines, &held, index, &words));
+            scored.push((in_line * 2 + in_place + in_path, file.modified, quoted));
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));

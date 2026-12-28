@@ -27,6 +27,7 @@ mod keychain;
 mod limits;
 mod link;
 mod model;
+mod office;
 mod search;
 mod service;
 
@@ -38,6 +39,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[global_allocator]
+static MEMORY: office::Counted = office::Counted;
 
 #[derive(Parser)]
 #[command(name = "pingless", version, about = "Reads one project folder and answers teammates' questions about it.")]
@@ -182,8 +186,9 @@ fn shown(found: &search::Answer, written: Option<&Result<model::Written, String>
     }
     for (number, finding) in found.findings.iter().enumerate() {
         match finding {
-            search::Finding::File { path, line, modified, excerpt } => {
-                lines.push(format!("{}. {path}:{line}  (changed {modified})", number + 1));
+            search::Finding::File { path, line, place, modified, excerpt } => {
+                let line = place.as_ref().map_or_else(|| format!(":{line}"), |place| format!(", {place}"));
+                lines.push(format!("{}. {path}{line}  (changed {modified})", number + 1));
                 lines.extend(excerpt.lines().map(|text| format!("    {text}")));
             }
             search::Finding::Commit { sha, date, subject, dead_end } => {
@@ -212,6 +217,8 @@ const NO_KEY: &str = "there is no model key. Set PINGLESS_MODEL_KEY, or store on
 fn try_once(folder: &Path, question: &str, writer: Option<&mut model::Writer>) -> String {
     // The same cleaning a question from the hub gets.
     let question: String = filter::plain(question).replace('\n', " ").chars().take(500).collect();
+    // The agent has read its office files before the first question comes, so this does too.
+    search::read_ahead(folder, &[], Duration::from_secs(30));
     let found = search::answer(folder, &[], &question);
     let written = match writer {
         _ if found.findings.is_empty() => None,
@@ -362,6 +369,13 @@ fn after_joining(settings: &config::Config, program: Result<String>, readers: Re
 }
 
 fn main() -> ExitCode {
+    // The box in which one office file is read (office.rs). Not a command for people, so
+    // it is not in the help, and nothing else of this program runs in it.
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some(office::COMMAND) {
+        let done = office::inside(&arguments.next().unwrap_or_default());
+        return if done { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

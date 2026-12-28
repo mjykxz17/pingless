@@ -63,6 +63,7 @@ MAX_QUESTION = 500  # live.py cuts a question at 500; the door says "too long" i
 MAX_FINDINGS = 50  # per answer; anything beyond is dropped
 MAX_EXCERPT = 4000
 MAX_SUBJECT = 500
+MAX_PLACE = 80
 MAX_PATH = 500
 MAX_WRITTEN = 600  # live.py cuts a written answer at the same length
 MAX_RETRY_S = 24 * 60 * 60
@@ -142,11 +143,17 @@ class FileFinding(BaseModel):
     line: int = Field(ge=0)
     modified: str = Field(pattern=DAY)
     excerpt: str
+    place: str | None = None  # in an office file: page 4, slide 2, sheet "Costs", row 12
 
     @field_validator('path')
     @classmethod
     def _path(cls, value: str) -> str:
         return clean(value, MAX_PATH, one_line=True)
+
+    @field_validator('place')
+    @classmethod
+    def _place(cls, value: str | None) -> str | None:
+        return value and clean(value, MAX_PLACE, one_line=True)
 
     @field_validator('excerpt')
     @classmethod
@@ -300,7 +307,7 @@ def new_mark(answers: list[Answer], *more: str) -> str:
     answers, and any `more`), so quoted text cannot contain a line that closes its own block."""
     quoted = '\n'.join([
         *more,
-        *(f'{f.path}\n{f.excerpt}' if isinstance(f, FileFinding) else f.subject for a in answers for f in a.findings),
+        *(f'{f.path}\n{f.place or ""}\n{f.excerpt}' if isinstance(f, FileFinding) else f.subject for a in answers for f in a.findings),
         *(f'{a.written.model}\n{a.written.text}' for a in answers if a.written),
     ])
     while True:
@@ -354,8 +361,10 @@ def render_answer(answer: Answer, mark: str) -> list[str]:
 
     for i, finding in enumerate(answer.findings, 1):
         if isinstance(finding, FileFinding):
-            lines.append(f'[{i}] file, line {finding.line}, modified {finding.modified}')
-            quoted = [f'path: {finding.path}', *(f'| {line}' for line in finding.excerpt.split('\n'))]
+            # A place holds names from inside the file, so it is quoted with the path.
+            line, place = ('', f', {finding.place}') if finding.place else (f', line {finding.line}', '')
+            lines.append(f'[{i}] file{line}, modified {finding.modified}')
+            quoted = [f'path: {finding.path}{place}', *(f'| {line}' for line in finding.excerpt.split('\n'))]
         else:
             dead = ', marked as a dead end' if finding.dead_end else ''
             lines.append(f'[{i}] commit {finding.sha}, {finding.date}{dead}')

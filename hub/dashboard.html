@@ -488,7 +488,7 @@ const working = () => now.turns.some((t) => t.state !== 'done');
 
 function sourceNode(s) {
   const from = cap(text(s.from, 64)), day = text(s.modified || s.date, 10);
-  const what = { file: text(s.path, 300) + (Number.isInteger(s.line) ? ':' + s.line : ''), commit: 'commit ' + text(s.sha, 10), goal: 'the project’s goal', not_doing: 'what the project is not doing', decision: 'a decision' }[s.kind] || 'something';
+  const what = { file: text(s.path, 300) + (s.place ? ', ' + text(s.place, 80) : Number.isInteger(s.line) ? ':' + s.line : ''), commit: 'commit ' + text(s.sha, 10), goal: 'the project’s goal', not_doing: 'what the project is not doing', decision: 'a decision' }[s.kind] || 'something';
   const more = [s.dead_end === true ? 'dead end' : '', s.late === true ? 'came in later' : '', s.saved === true ? 'saved answer from ' + when(s.as_of) : ''].filter(Boolean).join(', ');
   const body = s.kind === 'file' ? el('pre', { class: 'code said', tabindex: '0' }, block(s.excerpt)) : el('p', { class: 'words' }, block(s.kind === 'commit' ? s.subject : s.text, 600));
   return el('li', { class: 'source' }, el('p', { class: 'said' }, from + ' · ' + what, el('span', { class: 'muted' }, (day ? ' · ' + day : '') + (more ? ' · ' + more : ''))), body);

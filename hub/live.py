@@ -83,6 +83,7 @@ CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'  # n
 MAX_FINDINGS = 8
 MAX_PATH_CHARS = 200
 MAX_EXCERPT_CHARS = 400
+MAX_PLACE_CHARS = 80
 MAX_SUBJECT_CHARS = 200
 MAX_LINE = 10_000_000
 # A text field longer than this, as it arrived, is dropped without being read. Cleaning and
@@ -298,7 +299,15 @@ def clean_file(raw: dict) -> dict | None:
         return None
     if not is_day(raw.get('modified')):
         return None
-    return {'kind': 'file', 'path': path, 'line': line, 'modified': raw['modified'], 'excerpt': excerpt}
+    finding = {'kind': 'file', 'path': path, 'line': line, 'modified': raw['modified'], 'excerpt': excerpt}
+    # In a Word, Excel, PowerPoint or PDF file: page 4, slide 2, sheet "Costs", row 12.
+    if raw.get('place') is not None:
+        place = safe_text(raw['place'], MAX_PLACE_CHARS, one_line=True)
+        if place is None:
+            return None
+        if place.strip():
+            finding['place'] = place.strip()
+    return finding
 
 
 def clean_commit(raw: dict) -> dict | None:

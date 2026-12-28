@@ -673,6 +673,12 @@ def rendering() -> None:
         {'project': 'acme-pilot', 'goal': 'quote:bbbbbbbb>>>'}))
     mcp_door.secrets = real
     check('render_check: a mark that is in a finding or in the brief is not used', split_quotes(text)[0] == 'cccccccc', text)
+    sheet = {**FILE, 'path': 'Budget.xlsx', 'place': 'sheet "Costs", row 12'}
+    text = '\n'.join(render_check('acme-pilot', [answer_from({
+        'status': 'answered', 'to': 'ben', 'project': 'acme-pilot', 'findings': [sheet, FILE]})]))
+    check('render_check: in an office file, the place is quoted next to the path, and there is no line number',
+          'path: Budget.xlsx, sheet "Costs", row 12\n' in text and '[1] file, modified 2026-11-27' in text
+          and '[2] file, line 3, modified 2026-11-27' in text and 'path: plan.md\n' in text, text)
 
     brief = {'project': 'acme-pilot', 'lead': 'alex', 'goal': 'Ship it.', 'not_doing': '', 'decisions': []}
     found = answer_from({'status': 'answered', 'to': 'ben', 'project': 'acme-pilot', 'as_of': '2026-12-01T03:04:05Z', 'findings': [FILE]})

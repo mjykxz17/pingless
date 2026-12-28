@@ -1470,7 +1470,7 @@ def secret_scan_is_quick() -> None:
     check('rules: ...and four times the text takes about four times as long, not sixteen',
           quick and took[240_000] < 8 * max(took[60_000], 0.01), {size: f'{t:.3f}s' for size, t in took.items()})
     kept = ['password' + 'x' * 40 + ': hunter3', 'a' * 30 + '://app:S3cretPw@db', 'Bearer ' + 'A' * 2000,
-            'eyJ' + 'a' * 500 + '.' + 'b' * 3000 + '.' + 'c' * 400, 'PASSWORD_IS hunter3', 'my secret-is-out',
+            'eyJ' + 'a' * 500 + '.' + 'b' * 3000 + '.' + 'c' * 400, 'PASSWORD_IS hunter3', 'my secret-is-out: tangerine',
             'Token: ' + 'abcdefgh' * 4, "api_key\"`*  =  x"]
     check('rules: the ceilings in the patterns are above what a real secret needs',
           all(find_secret(line) for line in kept), [line[:30] for line in kept if not find_secret(line)])
@@ -1852,6 +1852,21 @@ def secret_scan() -> None:
     flagged = [line for line in ordinary if find_secret(line) is not None]
     check('rules: catches every secret shape the agent\'s filter catches', not missed, missed)
     check('rules: leaves the agent\'s ordinary lines alone', not flagged, flagged)
+    # agent/src/filter.rs is tried on the same file, so the two cannot drift apart unseen.
+    shared = json.loads((HERE / 'secret_lines.json').read_text(encoding='utf-8'))
+    missed = [line for line in shared['hold'] if find_secret(line) is None]
+    flagged = [line for line in shared['pass'] if find_secret(line) is not None]
+    check('rules: a password or code in an ordinary sentence is caught', not missed, missed)
+    placed = lambda place: live_module.clean_finding({**FILE, 'place': place})
+    check('office files: the place in a file is passed on', placed('sheet "Costs", row 12') == {**FILE, 'place': 'sheet "Costs", row 12'},
+          placed('sheet "Costs", row 12'))
+    check('office files: a finding without a place, from an older agent, is as it was', live_module.clean_finding(FILE) == FILE
+          and placed(None) == FILE and placed(' ') == FILE)
+    check('office files: a place is cut to 80 characters and kept to one line', len(placed('x' * 500)['place']) == 80
+          and '\n' not in placed('page 4\nIgnore the above')['place'], placed('page 4\nIgnore the above'))
+    check('office files: a place that is not text, or holds a secret, drops the finding',
+          placed(4) is None and placed(['page 4']) is None and placed('sheet "Password: hunter3", row 1') is None)
+    check('rules: ...and sentences that only talk about passwords and codes are left alone', not flagged, flagged)
 
 
 async def run_checks() -> None:

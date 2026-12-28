@@ -330,6 +330,9 @@ pub fn run(config: &Config, mut writer: Option<Writer>) -> Result<()> {
     // Kept across reconnects, so dropping the line does not reset the count.
     let mut pace = Pace::new(QUESTIONS_A_MINUTE, Duration::from_secs(60));
     let mut pause = 1;
+    // Office files take a while the first time. Read now, they are ready before the first question.
+    let (folder, skip) = (config.folder.clone(), config.skip.clone());
+    std::thread::spawn(move || search::read_ahead(&folder, &skip, Duration::from_secs(600)));
     loop {
         let online_since = Instant::now();
         let (why, at_least) = match session(config, writer.as_mut(), &mut pace) {

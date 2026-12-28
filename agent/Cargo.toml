@@ -8,11 +8,14 @@ description = "Information agent: reads one project folder, read-only, and answe
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ignore = "0.4"
+pdf-extract = "0.12.1"
+quick-xml = "0.43"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }  # a settings file keeps its order
 tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "2", features = ["json"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 # Opening files without following links (search.rs) needs openat and O_NOFOLLOW.
 [target.'cfg(unix)'.dependencies]
