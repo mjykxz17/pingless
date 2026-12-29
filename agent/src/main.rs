@@ -5,6 +5,7 @@
 //! or send anything other than its answers.
 //!
 //!   pingless connect <code>      connect a folder with a one-time code, then stay online
+//!   pingless share               see what teammates could ask about, and choose what they may
 //!   pingless run                 go online again later
 //!   pingless remove              stop, and forget this project
 //!   pingless auto on | off       have your coding agent check for overlap by itself
@@ -30,6 +31,7 @@ mod model;
 mod office;
 mod search;
 mod service;
+mod share;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -73,6 +75,21 @@ enum Command {
         /// Keep running in the background, also after a restart (Mac).
         #[arg(long)]
         stay: bool,
+    },
+    /// Show what teammates could ask about in this folder, and choose what they may. A new connection shares nothing.
+    Share {
+        /// Share only these files and folders.
+        #[arg(conflicts_with_all = ["all", "nothing"])]
+        paths: Vec<String>,
+        /// Share the whole folder.
+        #[arg(long, conflicts_with = "nothing")]
+        all: bool,
+        /// Stop sharing. The folder stays connected.
+        #[arg(long)]
+        nothing: bool,
+        /// The project, when this is not run in its folder.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Go online for a project that is already set up.
     Run {
@@ -135,7 +152,7 @@ enum Command {
         #[arg(long)]
         news: bool,
     },
-    /// Show what the agent would answer, without contacting any hub.
+    /// Show what the agent would answer if the whole folder were shared, without contacting any hub.
     Try {
         question: String,
         #[arg(long, default_value = ".")]
@@ -218,8 +235,8 @@ fn try_once(folder: &Path, question: &str, writer: Option<&mut model::Writer>) -
     // The same cleaning a question from the hub gets.
     let question: String = filter::plain(question).replace('\n', " ").chars().take(500).collect();
     // The agent has read its office files before the first question comes, so this does too.
-    search::read_ahead(folder, &[], Duration::from_secs(30));
-    let found = search::answer(folder, &[], &question);
+    search::read_ahead(folder, &search::Reach::whole(), Duration::from_secs(30));
+    let found = search::answer(folder, &search::Reach::whole(), &question);
     let written = match writer {
         _ if found.findings.is_empty() => None,
         Some(writer) => Some(writer.write("the owner", &question, &found)),
@@ -413,20 +430,34 @@ fn run(command: Command) -> Result<()> {
                 project: claimed.project,
                 folder,
                 skip: Vec::new(),
+                share: Vec::new(), // until the owner has seen what is in it, and said so
+                share_id: String::new(),
                 model: None,
             };
             let saved = config::save(&dir, &settings)?;
-            let seen = search::survey(&settings.folder, &settings.skip);
+            let program = std::env::current_exe()?;
+            let how = share::how(&quoted(&program.to_string_lossy()), None);
+            println!("Connected as {} on {}.\n{}", settings.member, settings.project, share::preview(&settings));
+            // An invite is run by a coding agent, which asks its user. Otherwise somebody may be at the keyboard.
+            let chosen = if joining { None } else { share::ask_here(&dir, &settings) };
+            let settings = match chosen {
+                Some((chosen, said)) => {
+                    println!("{said} To change it: {} share", quoted(&program.to_string_lossy()));
+                    chosen
+                }
+                None => {
+                    println!("{how}\n");
+                    settings
+                }
+            };
             if stay {
-                let (program, project) = (std::env::current_exe()?, &settings.project);
-                println!("Connected as {} on {project}.", settings.member);
-                println!("Reads only: {} ({} files; {} never read)", settings.folder.display(), seen.files, seen.never_read.len());
+                let project = &settings.project;
                 // Before the wait below, so that it is done even if this is cut off there.
                 if joining {
                     println!("{}\n", after_joining(&settings, auto::program(), service::home().map(|home| auto::readers(&home))));
                 }
                 match service::start(&dir, project, if joining { ONLINE_WAIT_JOINING } else { ONLINE_WAIT }) {
-                    Ok(true) => println!("Online. {project} can now get answers from this folder, and it keeps running after a restart."),
+                    Ok(true) => println!("Online, and it keeps running after a restart."),
                     Ok(false) => println!(
                         "Not online yet. It keeps trying. If your Mac asks to let pingless read this folder, click Allow. What it says: {}",
                         service::log_file(&dir, project)?.display()
@@ -438,11 +469,15 @@ fn run(command: Command) -> Result<()> {
                     ),
                 }
                 println!("To stop and remove it: {} remove {project}", quoted(&program.to_string_lossy()));
+                if joining {
+                    println!(
+                        "\nNothing in this folder is shared yet. Now show the user the list above, and ask: share all of it, only some of it, or \
+nothing for now? Only the user decides this. Then run their choice.\n{how}"
+                    );
+                }
                 return Ok(());
             }
-            println!("Set up as {}'s agent on {}.", settings.member, settings.project);
-            println!("Reads only: {}", settings.folder.display());
-            println!("Files it can read: {}", seen.files);
+            let seen = search::survey(&settings.folder, &search::Reach { skip: Vec::new(), ..search::Reach::whole() });
             if seen.cut_short {
                 println!(
                     "    (one look stops at {} files, {} MB of text, {} files and folders or {} MB of ignore files; the rest is not searched)",
@@ -459,15 +494,26 @@ fn run(command: Command) -> Result<()> {
                     search::MAX_RULES_BYTES / 1024
                 );
             }
-            println!("Never read: {} file(s), {} line(s) that look like secrets", seen.never_read.len(), seen.secret_lines);
-            for path in &seen.never_read {
-                println!("    {path}");
-            }
             println!("Key kept in: {}", saved.display());
             if no_run {
                 return Ok(());
             }
-            link::run(&settings, owners_writer(None, true)?)
+            link::run(&settings, &saved, owners_writer(None, true)?)
+        }
+        Command::Share { paths, all, nothing, project } => {
+            let (settings, from) = match &project {
+                Some(name) => config::load(&config::dir(None)?, Some(name)).map(|settings| (settings.clone(), settings.folder))?,
+                None => (connection_here()?, std::env::current_dir()?),
+            };
+            let program = quoted(&std::env::current_exe()?.to_string_lossy());
+            if paths.is_empty() && !all && !nothing {
+                println!("{}\n{}", share::preview(&settings), share::how(&program, project.as_deref()));
+                return Ok(());
+            }
+            let paths = if all { vec![settings.folder.to_string_lossy().into_owned()] } else { paths };
+            let (_, said) = share::choose(&config::dir(None)?, &settings, &from, &paths)?;
+            println!("{said} The agent keeps to it from its next answer on. What teammates were told before stays with them.");
+            Ok(())
         }
         Command::Remove { project, config_dir } => {
             let dir = config::dir(config_dir)?;
@@ -502,7 +548,8 @@ fn run(command: Command) -> Result<()> {
             // Said up front: with a pattern it cannot understand, the agent reads nothing.
             search::leave_out(&settings.folder, &settings.skip)
                 .context("a `skip` pattern in this agent's settings file is not valid")?;
-            match link::run(&settings, owners_writer(settings.model.as_deref(), true)?) {
+            let file = config::file_for(&dir, &settings.project)?;
+            match link::run(&settings, &file, owners_writer(settings.model.as_deref(), true)?) {
                 // Asking again with the same key would get the same answer: end well, so it is not started again.
                 Err(error) if service && error.is::<link::KeyRefused>() => {
                     eprintln!("{}", complaint(&error));
@@ -690,9 +737,20 @@ mod tests {
         assert!(Cli::try_parse_from(["pingless", "ask", "a question", "--id=a1"]).is_err());
     }
 
+    #[test]
+    fn sharing_is_one_choice_at_a_time() {
+        let share = |words: &[&str]| Cli::try_parse_from(["pingless", "share"].iter().chain(words));
+        for fine in [&[] as &[&str], &["--all"], &["--nothing"], &["docs", "notes.md"], &["--project", "acme", "--all"]] {
+            assert!(share(fine).is_ok(), "{fine:?}");
+        }
+        for wrong in [&["--all", "--nothing"] as &[&str], &["--all", "docs"], &["docs", "--nothing"]] {
+            assert!(share(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
     fn connection(hub: &str, project: &str, folder: &Path) -> config::Config {
         let (hub, token, project) = (hub.into(), format!("made-up-key-{project}"), project.into());
-        config::Config { hub, token, member: "ben".into(), project, folder: folder.to_path_buf(), skip: Vec::new(), model: None }
+        config::Config { hub, token, member: "ben".into(), project, folder: folder.to_path_buf(), skip: Vec::new(), share: vec![".".into()], share_id: String::new(), model: None }
     }
 
     #[test]
@@ -740,6 +798,8 @@ mod tests {
             project: "acme-pilot".into(),
             folder: home.path().to_path_buf(),
             skip: Vec::new(),
+            share: vec![".".into()],
+            share_id: String::new(),
             model: None,
         };
         std::fs::create_dir(home.path().join("claude")).unwrap();
@@ -793,6 +853,8 @@ mod tests {
             project: "acme-pilot".into(),
             folder: dir.path().to_path_buf(),
             skip: Vec::new(),
+            share: vec![".".into()],
+            share_id: String::new(),
             model: Some("claude-sonnet-5-5".into()),
         };
         let saved = std::fs::read_to_string(config::save(dir.path(), &settings).unwrap()).unwrap();

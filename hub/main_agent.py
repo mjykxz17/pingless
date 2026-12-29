@@ -555,8 +555,11 @@ class MainAgent:
         team = [person for person in self.live.people(project) if person != me]
         # A lead often does part of the work, so an answer without the asker's own agent has a hole in it.
         # Last, and only while it is online: nobody needs telling that their own agent is away.
-        if self.live.online(me, project):
+        if self.live.online(me, project) and not self.live.shares_nothing(me, project):
             team.append(me)
+        # Nobody is asked who is known to share nothing: it would only use up a place among those asked.
+        private = [person for person in team if self.live.shares_nothing(person, project)]
+        team = [person for person in team if person not in private]
         brief = self._brief(project)
         if wait := self.live.room(me, team, MAX_PEOPLE):  # before a model call is paid for
             return self._slow_down(turn, wait)
@@ -566,6 +569,7 @@ class MainAgent:
         turn['people'] = [
             {'name': person, 'outcome': 'asking', 'question': question, 'as_of': None} for person, question in asks
         ] + [{'name': person, 'outcome': 'not_asked', 'question': '', 'as_of': None} for person in team if person not in dict(asks)]
+        turn['people'] += [{'name': person, 'outcome': 'private', 'question': '', 'as_of': None} for person in private]
         turn['sources'] = self._from_brief(project, brief)
         if asks:
             turn['state'] = 'asking'
@@ -592,6 +596,9 @@ class MainAgent:
         """Put one person's answer into the turn. What came back was cleaned by live.py."""
         if result is None or result['status'] == 'refused':  # refused: they left the project a moment ago
             person['outcome'], person['dropped'] = 'failed', late  # late: the hub no longer keeps the question
+            return
+        if result['status'] == 'private':
+            person['outcome'] = 'private'
             return
         if result['status'] == 'held':
             person['outcome'], person['live_id'] = 'waiting', result['id']
@@ -689,16 +696,18 @@ class MainAgent:
         found = [s for s in turn['sources'] if 'as_of' in s]
         reached = [p['name'] for p in turn['people'] if p['outcome'] in ('found', 'nothing', 'saved')]
         silent = [p['name'] for p in turn['people'] if p['outcome'] in ('waiting', 'failed')]
+        private = [p['name'] for p in turn['people'] if p['outcome'] == 'private']
         asked = names(['your own agent' if name == turn['asker'] else name for name in reached]) if reached else ''
         nothing = (
             f'I found nothing on this from {asked}. I could not reach {names(silent)}, so this is not a no. Ask again later.'
             if reached and silent
             else f'I asked {asked} and found nothing on this.' if reached
             else 'I could not reach anyone who might know, so I cannot tell yet.' if silent
+            else 'I cannot tell yet.' if private and len(private) == len(turn['people'])
             else 'I asked nobody, because the project brief looked like enough, and then could not write an answer. '
                  'Read the brief, or ask again and name who might know.' if turn['people']
             else 'There is nobody to ask yet: nobody else is on this project, and your own agent is not connected.'
-        )
+        ) + (f' {names(private)} {"share" if len(private) > 1 else "shares"} nothing from their folder, so this is not a no.' if private else '')
         if not turn['sources']:
             return self._finish(turn, 'nothing', nothing, trouble)
         if trouble in NO_SECOND_CALL:
@@ -709,7 +718,7 @@ class MainAgent:
             'today': now()[:10],
             'earlier_questions_in_this_thread': self._earlier(turn),
             'reached': reached,
-            'not_reached': silent,
+            'not_reached': silent + private,
             'not_asked': [p['name'] for p in turn['people'] if p['outcome'] == 'not_asked'],
             'sources': [{k: v for k, v in s.items() if k not in ('cited', 'late')} for s in turn['sources']],
         }, ensure_ascii=False)
@@ -791,7 +800,7 @@ def coverage(people: list[dict]) -> str:
     def those(outcome: str) -> list[str]:
         return [p['name'] for p in people if p['outcome'] == outcome]
 
-    asked = [p['name'] for p in people if p['outcome'] != 'not_asked']
+    asked = [p['name'] for p in people if p['outcome'] not in ('not_asked', 'private')]
     said = [f'Asked {names(asked)}.' if asked else 'Answered without asking anyone.']
     if nothing := those('nothing'):
         said.append(f'Nothing on this from {names(nothing)}.')
@@ -807,6 +816,8 @@ def coverage(people: list[dict]) -> str:
         said.append(f'No reply from {names(failed)}.')
     if dropped := [p['name'] for p in people if p.get('dropped')]:
         said.append(f'Could not reach the agent of {names(dropped)}, and the question is no longer waiting there. Ask again.')
+    if private := those('private'):
+        said.append(f'{names(private)} {"share" if len(private) > 1 else "shares"} nothing from their folder, so what they have is not known.')
     if left := those('not_asked'):
         said.append(f'Did not ask {names(left)}.')
     return ' '.join(said)

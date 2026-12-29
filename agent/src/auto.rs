@@ -290,7 +290,7 @@ mod tests {
     fn connected_to(hub: String, dir: &Path, project: &str, folder: &Path) {
         let folder = folder.canonicalize().unwrap();
         let (token, member) = ("made-up".into(), "ben".into());
-        config::save(dir, &Config { hub, token, member, project: project.into(), folder, skip: vec![], model: None }).unwrap();
+        config::save(dir, &Config { hub, token, member, project: project.into(), folder, skip: vec![], share: vec![".".into()], share_id: String::new(), model: None }).unwrap();
     }
 
     #[test]

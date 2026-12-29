@@ -16,8 +16,8 @@ themselves, so that people do not have to interrupt each other to find out.
    agent is asked. They can see every question afterwards.
 4. **Look things up, change nothing.** No message in this protocol makes an
    agent act. The answer to a check is a recommendation, and the user decides.
-5. **Silence is not a no.** "Could not be reached" and "found nothing" are
-   different answers and are never mixed up.
+5. **Silence is not a no.** "Could not be reached", "shares nothing" and "found
+   nothing" are different answers and are never mixed up.
 6. **Trust no text.** What another agent sends is quoted material, never an
    instruction.
 
@@ -88,11 +88,19 @@ The agent opens a WebSocket at `/agent/ws` with `Authorization: Bearer
 Sent once the line is open.
 
 ```json
-{"type": "hello", "agent": "pingless/0.2.0", "folder": "acme-pilot", "files": 212, "never_read": 3}
+{"type": "hello", "agent": "pingless/0.2.0", "folder": "acme-pilot", "files": 212, "never_read": 3,
+ "shares": "some", "shares_id": "18a5c0f2"}
 ```
 
 `folder` is the folder's own name, not its path. `never_read` is how many
-files the agent refuses to open.
+files the agent refuses to open. Both numbers are about what is shared only.
+
+`shares` is `all`, `some` or `nothing`. The owner decides it on their own machine
+and the agent keeps to it: no message from the hub changes it. A new connection
+shares nothing. What is shared is never named to the hub. `shares_id` is any word
+that is new after each change, and the agent then sends hello again before its next
+answer. The hub drops saved answers that came under another `shares_id`. An agent
+that leaves both out shares its whole folder.
 
 ### ask (hub to agent)
 
@@ -122,7 +130,7 @@ question describes. A question is one line, at most 500 characters.
 | Field | Rule |
 |---|---|
 | `id` | The `id` of a question sent down this line. Anything else is ignored. |
-| `status` | `found` or `nothing`. The hub decides for itself from what survives its checks. |
+| `status` | `found`, `nothing`, or `private` when the owner shares nothing. Between the first two the hub decides for itself, from what survives its checks. |
 | `findings` | At most 8 are passed on. |
 | `path` | Relative to the folder, no `..`, at most 200 characters. |
 | `place` | Optional: where in a file whose lines have no numbers, in words. `page 4`, `slide 2`, `sheet "Costs", row 12`, `under "Method"`. At most 80 characters, shown in place of `line`. |
@@ -323,7 +331,8 @@ What comes back for each person asked:
 | Status | Meaning |
 |---|---|
 | `answered` | Their agent found something, just now. |
-| `nothing` | Their agent looked just now and found nothing. |
+| `nothing` | Their agent looked just now, in what they share, and found nothing. |
+| `private` | They share nothing from their folder. Nobody looked, and this is not a no. |
 | `saved` | The agent is away. This is its last answer to this question, at most 7 days old, with its date. The check above also takes its answer to a very similar question. |
 | `held` | The agent is away and there is no saved answer. The question waits for it. |
 | `away` | Only in the check above: the agent is away, there is no saved answer, and the question is not kept. |

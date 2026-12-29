@@ -142,9 +142,45 @@ impl Answer {
     }
 }
 
+/// Which part of the folder counts: what is left out, and what the owner shares.
+#[derive(Clone)]
+pub struct Reach {
+    /// Patterns of files that are never looked at.
+    pub skip: Vec<String>,
+    /// Files and folders, relative to the root. "." is all of it; empty is nothing.
+    pub share: Vec<String>,
+}
+
+impl Reach {
+    pub fn whole() -> Self {
+        Reach { skip: Vec::new(), share: vec![".".into()] }
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.share.iter().any(|path| path == ".")
+    }
+
+    /// In a word, as the hub is told.
+    pub fn word(&self) -> &'static str {
+        if self.is_whole() { "all" } else if self.share.is_empty() { "nothing" } else { "some" }
+    }
+
+    /// Is this path shared? Whole names are compared, so "docs" does not share "docs-old".
+    pub fn covers(&self, relative: &Path) -> bool {
+        self.is_whole() || self.share.iter().any(|path| !path.is_empty() && relative.starts_with(path))
+    }
+
+    /// Shared, or a folder on the way to something that is.
+    fn leads_to(&self, relative: &Path) -> bool {
+        self.covers(relative) || self.share.iter().any(|path| Path::new(path).starts_with(relative))
+    }
+}
+
 /// What the agent sees when it looks at the folder, without any question.
 pub struct Survey {
     pub files: usize,
+    /// The paths of those files.
+    pub paths: Vec<String>,
     pub never_read: Vec<String>,
     pub secret_lines: usize,
     /// The folder is bigger than one look covers (`LIMITS`).
@@ -355,13 +391,14 @@ pub fn leave_out(root: &Path, skip: &[String]) -> Result<Override, ignore::Error
 /// left out; a `.gitignore` counts even when the folder is not a repository.
 fn entries(
     root: &Path,
-    skip: &[String],
+    reach: &Reach,
     rules: Option<Arc<Mutex<Rules>>>,
     most: usize,
 ) -> impl Iterator<Item = DirEntry> {
     // A pattern that cannot be understood must not quietly mean "leave nothing
     // out", so in that case nothing is read at all.
-    let walk = leave_out(root, skip).ok().map(|overrides| {
+    let (shared, top) = (reach.clone(), root.to_path_buf());
+    let walk = leave_out(root, &reach.skip).ok().map(|overrides| {
         WalkBuilder::new(root)
             .overrides(overrides)
             .hidden(false)
@@ -379,6 +416,7 @@ fn entries(
             // so a project that is itself called "build" is still read.
             .filter_entry(move |entry| {
                 !filter::skipped_dir(entry.file_name())
+                    && relative_of(&top, entry.path()).is_some_and(|relative| shared.leads_to(&relative))
                     && rules.as_ref().map_or(true, |rules| locked(rules).allows(entry))
             })
             // Same question, same folder, same answer: ties keep this order.
@@ -663,25 +701,25 @@ fn read_later(files: Waiting) {
 }
 
 /// Reads every office file once, without hurry, so that the first question does not have to wait for them.
-pub fn read_ahead(root: &Path, skip: &[String], within: Duration) {
-    text_files(root, skip, &Limits { office: within, office_each: ALL_THE_TIME, ..LIMITS });
+pub fn read_ahead(root: &Path, reach: &Reach, within: Duration) {
+    text_files(root, reach, &Limits { office: within, office_each: ALL_THE_TIME, ..LIMITS });
 }
 
 /// Every readable text file under the folder, after the leave-out filter, and
 /// whether a limit stopped the look before the end of the folder.
-fn text_files(root: &Path, skip: &[String], limits: &Limits) -> Look {
+fn text_files(root: &Path, reach: &Reach, limits: &Limits) -> Look {
     let rules = Arc::new(Mutex::new(Rules::new(root, limits.rules)));
     let mut files: Vec<Option<TextFile>> = Vec::new();
     let mut wanted = Vec::new();
     let (mut looked_at, mut bytes, mut full) = (0, 0, false);
-    for entry in entries(root, skip, Some(Arc::clone(&rules)), limits.entries) {
+    for entry in entries(root, reach, Some(Arc::clone(&rules)), limits.entries) {
         looked_at += 1;
         // A symbolic link is reported as a link, not a file, so it is skipped.
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
         let Some(relative) = relative_of(root, entry.path()) else { continue };
-        if filter::denied(&relative) {
+        if filter::denied(&relative) || !reach.covers(&relative) {
             continue;
         }
         if files.len() >= limits.files || bytes >= limits.bytes {
@@ -716,8 +754,8 @@ fn text_files(root: &Path, skip: &[String], limits: &Limits) -> Look {
     Look { files, cut_short: full || rules.spent || looked_at >= limits.entries, unread_folders: rules.unread }
 }
 
-pub fn survey(root: &Path, skip: &[String]) -> Survey {
-    let Look { files, cut_short, unread_folders } = text_files(root, skip, &LIMITS);
+pub fn survey(root: &Path, reach: &Reach) -> Survey {
+    let Look { files, cut_short, unread_folders } = text_files(root, reach, &LIMITS);
     let secret_lines = files
         .iter()
         .map(|file| {
@@ -726,14 +764,14 @@ pub fn survey(root: &Path, skip: &[String]) -> Survey {
         })
         .sum();
     // Count refused files even when git ignores them (a .env usually is).
-    let mut never_read: Vec<String> = entries(root, skip, None, LIMITS.entries)
+    let mut never_read: Vec<String> = entries(root, reach, None, LIMITS.entries)
         .filter(|entry| entry.file_type().is_some_and(|kind| !kind.is_dir()))
         .filter_map(|entry| relative_of(root, entry.path()))
-        .filter(|relative| filter::denied(relative))
+        .filter(|relative| filter::denied(relative) && reach.covers(relative))
         .map(|relative| sendable(&relative))
         .collect();
     never_read.sort();
-    Survey { files: files.len(), never_read, secret_lines, cut_short, unread_folders }
+    Survey { files: files.len(), paths: files.into_iter().map(|file| file.relative).collect(), never_read, secret_lines, cut_short, unread_folders }
 }
 
 const STOP_WORDS: &[&str] = &[
@@ -967,6 +1005,11 @@ fn path_outside(root: &Path, path: &OsStr) -> OsString {
     std::env::join_paths(kept).unwrap_or_default()
 }
 
+/// How many commit messages there are to ask about.
+pub fn history(root: &Path) -> usize {
+    commits(root).len()
+}
+
 /// The newest commits, newest first. Subjects only: bodies and changes are not read.
 fn commits(root: &Path) -> Vec<Commit> {
     commits_with(root, &std::env::var_os("PATH").unwrap_or_default(), GIT_DEADLINE)
@@ -1117,14 +1160,15 @@ fn recent(files: &[TextFile], history: &[Commit]) -> Vec<(Finding, String)> {
     found
 }
 
-pub fn answer(root: &Path, skip: &[String], question: &str) -> Answer {
-    answer_within(root, skip, question, &LIMITS)
+pub fn answer(root: &Path, reach: &Reach, question: &str) -> Answer {
+    answer_within(root, reach, question, &LIMITS)
 }
 
-fn answer_within(root: &Path, skip: &[String], question: &str, limits: &Limits) -> Answer {
+fn answer_within(root: &Path, reach: &Reach, question: &str, limits: &Limits) -> Answer {
     let words = keywords(question);
-    let files = text_files(root, skip, limits).files;
-    let history = commits(root);
+    let files = text_files(root, reach, limits).files;
+    // A subject can speak of any file, so history goes with the whole folder or not at all.
+    let history = if reach.is_whole() { commits(root) } else { Vec::new() };
     // With two or more words to go on, one word alone is not a match.
     let needed = words.len().min(2);
     let mut held_back = 0;
@@ -1237,7 +1281,7 @@ mod tests {
     }
 
     fn ask(dir: &Path, question: &str) -> Answer {
-        answer(dir, &[], question)
+        answer(dir, &Reach::whole(), question)
     }
 
     /// Everything that would leave the machine for this answer: what goes to
@@ -1305,7 +1349,7 @@ mod tests {
         assert_eq!(file_paths(&found), ["notes.md"]);
         assert!(!sent(&found).contains("zebra"));
         assert_eq!(found.files_read, 1);
-        assert_eq!(survey(dir.path(), &[]).never_read, [".env", "deploy.pem", "secrets/x.md"]);
+        assert_eq!(survey(dir.path(), &Reach::whole()).never_read, [".env", "deploy.pem", "secrets/x.md"]);
     }
 
     #[test]
@@ -1319,7 +1363,7 @@ mod tests {
         assert_eq!(file_paths(&found), ["notes.md"]);
         assert!(!sent(&found).contains("zebra"));
         // Still counted as never read, although git would not list them.
-        assert_eq!(survey(dir.path(), &[]).never_read, [".env", "deploy.pem", "secrets/x.md"]);
+        assert_eq!(survey(dir.path(), &Reach::whole()).never_read, [".env", "deploy.pem", "secrets/x.md"]);
     }
 
     // ---- secret-looking lines
@@ -1342,7 +1386,7 @@ mod tests {
         // Both secret lines are counted for the owner, the one that has
         // nothing to do with the question included.
         assert_eq!(found.held_back, 2);
-        assert_eq!(survey(dir.path(), &[]).secret_lines, 2);
+        assert_eq!(survey(dir.path(), &Reach::whole()).secret_lines, 2);
     }
 
     #[test]
@@ -1382,7 +1426,7 @@ mod tests {
         let found = ask(dir.path(), QUESTION);
         assert_eq!(file_paths(&found), ["ops.md"]);
         assert!(!sent(&found).contains("nxS2PFOi"), "{}", sent(&found));
-        assert_eq!(survey(dir.path(), &[]).secret_lines, 1);
+        assert_eq!(survey(dir.path(), &Reach::whole()).secret_lines, 1);
     }
 
     #[test]
@@ -1537,7 +1581,7 @@ mod tests {
             write(dir.path(), &format!("notes/n{n:02}.md"), "rate limit import api\n");
         }
         let look = |limits: &Limits| {
-            let seen = text_files(dir.path(), &[], limits);
+            let seen = text_files(dir.path(), &Reach::whole(), limits);
             (seen.files.len(), seen.cut_short)
         };
         assert_eq!(look(&LIMITS), (12, false));
@@ -1546,7 +1590,7 @@ mod tests {
         assert_eq!(look(&Limits { bytes: 50, ..LIMITS }), (3, true));
         // The folder itself, `notes`, and two files in it.
         assert_eq!(look(&Limits { entries: 4, ..LIMITS }), (2, true));
-        let found = answer_within(dir.path(), &[], QUESTION, &Limits { files: 5, ..LIMITS });
+        let found = answer_within(dir.path(), &Reach::whole(), QUESTION, &Limits { files: 5, ..LIMITS });
         assert_eq!((found.files_read, found.findings.len()), (5, 5));
     }
 
@@ -1574,7 +1618,7 @@ mod tests {
 
     /// The names of the notes one look reads (the ignore files themselves are text too).
     fn notes_read(root: &Path) -> Vec<String> {
-        let seen = text_files(root, &[], &LIMITS);
+        let seen = text_files(root, &Reach::whole(), &LIMITS);
         seen.files.into_iter().map(|file| file.relative).filter(|name| !name.ends_with("ignore")).collect()
     }
 
@@ -1641,7 +1685,7 @@ mod tests {
             // On a thread, so that an agent left waiting on the pipe fails this test instead of stopping it.
             let (done, wait) = mpsc::channel();
             let folder = root.clone();
-            thread::spawn(move || done.send((notes_read(&folder), sent(&ask(&folder, QUESTION)), survey(&folder, &[]))));
+            thread::spawn(move || done.send((notes_read(&folder), sent(&ask(&folder, QUESTION)), survey(&folder, &Reach::whole()))));
             let (read, sent, seen) = wait.recv_timeout(Duration::from_secs(20)).expect("the look never came back");
             // Its rules are unknown, so the folder it is in is not read; the rest is.
             assert_eq!(read, ["notes.md"], "with {name} planted");
@@ -1663,7 +1707,7 @@ mod tests {
         ]);
         let root = dir.path();
         assert_eq!(notes_read(root), ["notes.md"]);
-        assert_eq!(survey(root, &[]).unread_folders, 1);
+        assert_eq!(survey(root, &Reach::whole()).unread_folders, 1);
 
         // The same text for the same folder is not parsed a second time.
         let text = |rules: &str| [String::new(), rules.to_string()];
@@ -1672,7 +1716,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &parsed(root, text("other/\n")).unwrap()));
 
         // All the ignore files of one look share a limit; past it the look stops.
-        let seen = text_files(root, &[], &Limits { rules: 4, ..LIMITS });
+        let seen = text_files(root, &Reach::whole(), &Limits { rules: 4, ..LIMITS });
         assert_eq!((seen.files.len(), seen.cut_short, seen.unread_folders), (0, true, 0));
     }
 
@@ -1682,12 +1726,44 @@ mod tests {
             ("private/idea.md", "rate limit import api zebra\n"),
             ("notes.md", "rate limit import api\n"),
         ]);
-        let found = answer(dir.path(), &["private/".to_string()], QUESTION);
+        let found = answer(dir.path(), &Reach { skip: vec!["private/".into()], ..Reach::whole() }, QUESTION);
         assert_eq!(file_paths(&found), ["notes.md"]);
         // A pattern that cannot be understood stops all reading.
         let broken = ["notes[".to_string()];
         assert!(leave_out(dir.path(), &broken).is_err());
-        assert_eq!(answer(dir.path(), &broken, QUESTION).files_read, 0);
+        assert_eq!(answer(dir.path(), &Reach { skip: broken.to_vec(), ..Reach::whole() }, QUESTION).files_read, 0);
+    }
+
+    #[test]
+    fn only_what_is_shared_is_looked_at() {
+        let line = "Rate limit on the import API: tried nginx\n";
+        let dir = folder(&[("docs/a.md", line), ("docs/deep/b.md", line), ("docs-old/c.md", line), ("notes.md", line), ("docs/.env", "x"), ("top.pem", "x")]);
+        let root = dir.path();
+        make_repository(root);
+        commit(root, "readme.md", "hello\n", "Rate limit on the import API: gave up");
+        let shares = |share: &[&str]| Reach { share: share.iter().map(|path| path.to_string()).collect(), ..Reach::whole() };
+        let asked = |share: &[&str]| answer(root, &shares(share), QUESTION);
+        let paths = |share: &[&str]| {
+            let found = asked(share);
+            let mut paths: Vec<String> = file_paths(&found).into_iter().map(String::from).collect();
+            paths.sort();
+            (paths, commit_subjects(&found).len())
+        };
+        assert_eq!(paths(&["."]).1, 1);
+        assert_eq!(paths(&["."]).0.len(), 4);
+        // A commit's subject can speak of any file, so it goes only with the whole folder.
+        assert_eq!(paths(&["docs"]), (vec!["docs/a.md".into(), "docs/deep/b.md".into()], 0));
+        assert_eq!(paths(&["docs/deep", "notes.md"]), (vec!["docs/deep/b.md".into(), "notes.md".into()], 0));
+        for none in [&[] as &[&str], &["gone"], &[""], &["doc"]] {
+            assert_eq!(paths(none), (vec![], 0), "{none:?}");
+            assert!(asked(none).findings.is_empty());
+        }
+        // "What is she working on?" falls back to what is newest, and keeps to the same part.
+        let lately = answer(root, &shares(&["notes.md"]), "What is she working on lately?");
+        assert_eq!((file_paths(&lately), commit_subjects(&lately).len()), (vec!["notes.md"], 0));
+        // Not even the number of files that are never read is told of the rest.
+        assert_eq!(survey(root, &shares(&["docs"])).never_read, ["docs/.env"]);
+        assert!(survey(root, &shares(&[])).never_read.is_empty());
     }
 
     // ---- commit history

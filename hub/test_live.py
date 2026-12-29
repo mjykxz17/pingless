@@ -502,7 +502,7 @@ async def handshake(h: Hub, ben_key: str) -> Agent:
     seen = await h.online('ben')
     check('agents: online with the hello details, and only the known ones',
           seen == {'member': 'ben', 'role': 'member', 'online': True, 'since': seen.get('since'),
-                   'agent': 'pingless/0.1.0', 'folder': 'acme-pilot', 'files': 212, 'never_read': 3}
+                   'agent': 'pingless/0.1.0', 'folder': 'acme-pilot', 'files': 212, 'never_read': 3, 'shares': 'all'}
           and AS_OF.fullmatch(seen['since']) is not None, seen)
     listing = (await h.get('chloe', f'/api/agents?project={ACME}')).json()
     check('agents: everyone on the project is listed, offline ones too',
@@ -1009,6 +1009,54 @@ async def saved_per_asker() -> None:
 # ------------------------------------------------- the written answer (job 1)
 
 
+async def sharing() -> None:
+    """A folder that shares nothing is not a folder with nothing in it, and what is no longer shared is not given out again."""
+    with tempfile.TemporaryDirectory(prefix='hub-live-shares-') as name:
+        live, key, question = fresh_live(name), ('ben', ACME), 'Has anyone tried a rate limiter?'
+        hello = {'type': 'hello', 'agent': 'pingless/0.2.0', 'folder': 'acme', 'files': 3, 'never_read': 0}
+
+        def says(line: Line, shares: str, shares_id: str) -> str | None:
+            return live._heard(key, line, json.dumps({**hello, 'shares': shares, 'shares_id': shares_id}))
+
+        def saved() -> int:
+            return len(json.loads((Path(name) / 'live_saved.json').read_text()))
+
+        line = await come_online(live, *key)
+        says(line, 'all', 'one')
+        first = await live.ask('alex', ACME, 'ben', question)
+        go_offline(live, *key)
+        away = await live.ask('alex', ACME, 'ben', question)
+        check('shares: an answer is saved as ever', (first['status'], away['status']) == ('answered', 'saved'), (first, away))
+        line = await come_online(live, *key)
+        says(line, 'all', 'one')
+        check('shares: coming back with the same choice keeps it', saved() == 1)
+        check('shares: a changed choice is taken on the open line, and drops what was said before', says(line, 'nothing', 'two') is None and saved() == 0
+              and live.shares_nothing(*key))
+        listed = next(e for e in live.agents('alex', ACME) if e['member'] == 'ben')
+        check('shares: the project sees how much, and not the id', listed['shares'] == 'nothing' and 'shares_id' not in listed, listed)
+
+        async def private(text: str) -> None:
+            frame = json.dumps({'type': 'answer', 'id': json.loads(text)['id'], 'status': 'private', 'findings': [FILE], 'left_out': 0})
+            asyncio.get_running_loop().call_soon(live._heard, key, line, frame)
+
+        line.socket.send_text = private
+        told = await live.ask('alex', ACME, 'ben', question)
+        check('shares: nothing shared is its own answer, with nothing in it and nothing saved',
+              told == {'status': 'private', 'to': 'ben', 'project': ACME, 'findings': [], 'left_out': 0} and saved() == 0, told)
+        everyone = await live.check('alex', ACME, question, hold=False)
+        check('shares: ...in a check too', {r['to']: r['status'] for r in everyone['results']} == {'ben': 'private', 'chloe': 'away'}, everyone)
+        go_offline(live, *key)
+        held = await live.ask('alex', ACME, 'ben', question)
+        check('shares: offline, nothing from before is left to give', held['status'] == 'held', held)
+        socket = Answering(live, key, ())
+        socket.send_text = private
+        line = socket.line = Line(socket, since=live_module.now())
+        live._lines[key] = line
+        live._catch_up(key)
+        await line.catch_up
+        check('shares: a question that waited is told the same', live.fetch('alex', held['id'])['status'] == 'private')
+
+
 async def written_answers(h: Hub, ben: Agent) -> None:
     good = await h.ask('alex', ACME, 'ben', 'A summary please')
     check('written: a well-formed written answer comes back beside the findings',
@@ -1369,6 +1417,9 @@ async def agent_line_rules(h: Hub, chloe_key: str) -> None:
         'agent is far too long': {**hello, 'agent': 'a' * 256},
         'folder is missing': {k: v for k, v in hello.items() if k != 'folder'},
         'folder is far too long': {**hello, 'folder': 'f' * 256},
+        'shares is an unknown word': {**hello, 'shares': 'most'},
+        'shares is a list': {**hello, 'shares': ['all']},
+        'shares_id is odd': {**hello, 'shares_id': 'a\nb'},
     }
     for why, bad in wrong.items():
         code, reason = await dropped_for(chloe_key, bad)
@@ -1907,6 +1958,7 @@ async def run_checks() -> None:
         await alex_billing.stop()
         await survives_restart(ben_key_now)
         await saved_per_asker()
+        await sharing()
         secret_scan()
         secret_scan_is_quick()
 

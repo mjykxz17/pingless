@@ -7,8 +7,9 @@ and stays connected; the hub passes questions down that line. Nothing ever
 connects in to anyone's machine.
 
     hub -> agent   {"type":"ask","id":"…","from":"ben","mode":"ask"|"check","question":"…"}
-    agent -> hub   {"type":"hello","agent":"…","folder":"…","files":212,"never_read":3}
-    agent -> hub   {"type":"answer","id":"…","status":"found"|"nothing","findings":[…],"left_out":0,
+    agent -> hub   {"type":"hello","agent":"…","folder":"…","files":212,"never_read":3,
+                    "shares":"all"|"some"|"nothing","shares_id":"…"}      (sent again when it changes)
+    agent -> hub   {"type":"answer","id":"…","status":"found"|"nothing"|"private","findings":[…],"left_out":0,
                     "written":{"text":"…","cites":[1,3],"model":"…"}}      (written is optional)
 
 Before either rule below comes how often: an asker has a budget of questions a
@@ -42,6 +43,11 @@ What the hub enforces, in this order:
 An agent that is offline (or silent for 20 seconds) is answered for from the
 last saved answer to the same question, if it is under 7 days old; if there is
 none, the question is held and delivered when the agent comes back.
+
+An agent whose owner shares nothing answers "private". That is not "nothing
+found", and is never shown as it. What an owner shares is decided and kept to
+on their own machine (agent/src/share.rs). When it changes, saved answers from
+before are dropped, so nothing that is no longer shared is given out again.
 
 Kept in the state folder as plain JSON, so anyone can open it and see:
     agents.json        agent keys, as SHA-256 only: the hub cannot give a key back
@@ -121,6 +127,10 @@ CLAIMS_OVERALL = 100  # ...and from everywhere together
 # more than a dozen people asking it as fast as their own budgets allow. Counted for
 # the agent's key, not for the connection: dialling again does not start the count over.
 AGENT_MESSAGES_PER_MINUTE = 120
+
+PRIVATE = 'private'  # what an agent answers when its owner shares nothing
+SHARES = ('all', 'some', 'nothing')
+SHARES_ID = re.compile(r'[0-9A-Za-z]{0,64}')
 
 DAY = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
 SHA = re.compile(r'[0-9a-fA-F]{7,40}')
@@ -376,7 +386,7 @@ def clean_written(raw, places: list[int | None]) -> tuple[dict | None, int]:
 
 def clean_answer(message: dict) -> tuple[list[dict], int, dict | None]:
     """(findings, how many things the hub held back, written or None) from an agent's answer.
-    Its own "status" is ignored: whether it found anything is decided by what survives the
+    Its own "status" is ignored, but for "private" (see _heard): whether it found anything is decided by what survives the
     cleaning. So is its own `left_out`: the agent now always sends 0, and a number from a
     program the hub does not trust has no place in what the hub says. The count returned
     is for the agent's owner only (see _record and history_for)."""
@@ -394,8 +404,12 @@ def clean_hello(message: dict) -> dict | None:
         return None
     if not all(type(number) is int and 0 <= number <= MAX_LINE for number in numbers):
         return None
+    # An agent from before there was a choice says neither: its owner connected the whole folder.
+    shares, shares_id = message.get('shares', 'all'), message.get('shares_id', '')
+    if shares not in SHARES or not isinstance(shares_id, str) or not SHARES_ID.fullmatch(shares_id):
+        return None
     agent, folder = (safe_text(word, MAX_NAME_CHARS, one_line=True) or '' for word in words)
-    return {'agent': agent, 'folder': folder, 'files': numbers[0], 'never_read': numbers[1]}
+    return {'agent': agent, 'folder': folder, 'files': numbers[0], 'never_read': numbers[1], 'shares': shares, 'shares_id': shares_id}
 
 
 def clean_question(question) -> str | None:
@@ -519,6 +533,11 @@ class Live:
 
     def online(self, person: str, project: str) -> bool:
         return (person, project) in self._lines
+
+    def shares_nothing(self, person: str, project: str) -> bool:
+        """Known only while their agent is online. False when it is not: then it has to be asked."""
+        line = self._lines.get((person, project))
+        return line is not None and line.hello.get('shares') == 'nothing'
 
     def people(self, project: str) -> list[str]:
         info = self.manager.projects[project]
@@ -663,6 +682,7 @@ class Live:
             if hello is None:
                 return 'a hello with a missing or wrong field'
             line.hello = hello
+            self._forget_saved(key, hello['shares_id'])
         elif message.get('type') == 'answer':
             # An answer to a question that was never sent is still ignored, not punished:
             # a late answer can cross a question being dropped.
@@ -676,7 +696,7 @@ class Live:
         # An agent can answer only a question that was sent down this very line.
         if not isinstance(ask_id, str) or ask_id not in line.sent:
             return
-        reply = clean_answer(message)
+        reply = PRIVATE if message.get('status') == PRIVATE else clean_answer(message)
         future = line.waiting.get(ask_id)
         if future and not future.done():
             future.set_result(reply)
@@ -687,8 +707,16 @@ class Live:
         if held and held['result'] is None and (held['to'], held['project']) == key:
             self._settle(held, reply)
 
+    def _forget_saved(self, key: tuple[str, str], shares_id: str) -> None:
+        """Drop what this agent said while its owner shared something else."""
+        old = [k for k, s in self._saved.items() if k[:2] == key and s.get('shares_id', '') != shares_id]
+        for k in old:
+            del self._saved[k]
+        if old:
+            store(self._saved_file, list(self._saved.values()))
+
     async def _exchange(self, line: Line, ask_id: str, asker: str, mode: str, question: str):
-        """Send one question down a line and wait. Returns (findings, held back, written), or
+        """Send one question down a line and wait. Returns (findings, held back, written), PRIVATE, or
         None if the line dropped or the agent stayed silent past the timeout."""
         future = asyncio.get_running_loop().create_future()
         line.waiting[ask_id] = future
@@ -730,7 +758,7 @@ class Live:
     async def ask(self, asker: str, project: str, to: str, question: str, mode: str = 'ask') -> dict:
         """Ask one person's agent. See the module docstring for the order of checks.
 
-        Returns {'status': 'answered'|'nothing'|'saved'|'held'|'refused'|'slow_down', 'to', 'project',
+        Returns {'status': 'answered'|'nothing'|'private'|'saved'|'held'|'refused'|'slow_down', 'to', 'project',
         'as_of' (answered/nothing/saved), 'findings', 'left_out' (always 0), 'id' (only when held),
         'retry_after' (seconds, only for slow_down), 'written': {'text', 'cites', 'model'} (optional:
         a summary by a model on the owner's machine; cites are 1-based positions in 'findings')}.
@@ -830,13 +858,15 @@ class Live:
     # ------------------------------------------------- answers: fresh, saved
 
     def _fresh(
-        self, asker: str, key: tuple[str, str], question: str, reply: tuple[list[dict], int, dict | None],
+        self, asker: str, key: tuple[str, str], question: str, reply: tuple[list[dict], int, dict | None] | str,
     ) -> tuple[dict, int]:
         """(the reply for an answer that just arrived, how many things the hub held back from it).
         The reply also becomes the saved answer to that question. The count is kept apart from
         the reply because the reply is the asker's, and the count is not for them."""
-        findings, held_back, written = reply
         to, project = key
+        if reply == PRIVATE:
+            return {'status': PRIVATE, 'to': to, 'project': project, 'findings': [], 'left_out': 0}, 0
+        findings, held_back, written = reply
         result = {
             'status': 'answered' if findings else 'nothing', 'to': to, 'project': project,
             'as_of': now(), 'findings': findings, 'left_out': 0,
@@ -857,6 +887,9 @@ class Live:
             'to': key[0], 'project': key[1], 'question': key[2], 'asker': first,
             **{k: v for k, v in result.items() if k in ('as_of', 'findings', 'written')},
         }
+        line = self._lines.get(key[:2])
+        if line and (shares_id := line.hello.get('shares_id')):
+            self._saved[key]['shares_id'] = shares_id
         self._saved = {k: s for k, s in self._saved.items() if age_s(s['as_of']) < self.saved_ttl_s}
         theirs = [k for k, s in self._saved.items() if s.get('asker') == first]
         for stale in theirs[: max(0, len(theirs) - MAX_SAVED_PER_ASKER)]:
@@ -931,7 +964,7 @@ class Live:
         store(self._held_file, list(self._held.values()))
         return self._held_reply(self._held[ask_id])
 
-    def _settle(self, held: dict, reply: tuple[list[dict], int, dict | None]) -> None:
+    def _settle(self, held: dict, reply: tuple[list[dict], int, dict | None] | str) -> None:
         """A held question got its answer: keep it for the asker to fetch, and log it for the owner."""
         result, held_back = self._fresh(held['asker'], (held['to'], held['project']), held['question'], reply)
         held['result'] = {**result, 'id': held['id']}
@@ -1006,6 +1039,6 @@ class Live:
         for person in self.people(project):
             line = self._lines.get((person, project))
             entry = {'member': person, 'role': 'manager' if self.manager.is_manager(person, project) else 'member'}
-            entry |= {'online': True, 'since': line.since, **line.hello} if line else {'online': False}
+            entry |= {'online': True, 'since': line.since, **{k: v for k, v in line.hello.items() if k != 'shares_id'}} if line else {'online': False}
             listing.append(entry)
         return listing

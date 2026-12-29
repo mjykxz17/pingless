@@ -343,15 +343,17 @@ function drawGoal() {
 }
 
 function drawPeople() {
-  if (!changed('people', now.project, now.me, now.people.map((p) => [p.member, p.online]))) return;
+  if (!changed('people', now.project, now.me, now.people.map((p) => [p.member, p.online, p.shares]))) return;
   put($('people'), now.people.map((p) => {
     const name = text(p.member, 64), me = name === now.me;
     const chip = button('', () => {
       $('question').value = me ? 'What have I been working on lately?' : 'What is ' + cap(name) + ' working on lately?';
       $('question').focus();
     }, 'person');
-    chip.append(el('span', { class: p.online ? 'dot on' : 'dot', 'aria-hidden': 'true' }), el('span', { class: 'said' }, me ? 'You' : cap(name)),
-      el('span', { class: 'sr' }, p.online ? ', agent online' : ', agent offline'));
+    const closed = p.online && p.shares === 'nothing', state = closed ? 'shares nothing yet' : p.online ? 'agent online' : 'agent offline';
+    chip.title = state;
+    chip.append(el('span', { class: p.online && !closed ? 'dot on' : 'dot', 'aria-hidden': 'true' }), el('span', { class: 'said' }, me ? 'You' : cap(name)),
+      el('span', { class: 'sr' }, ', ' + state));
     return chip;
   }));
 }
@@ -363,6 +365,7 @@ function nextStep() {
   const due = {
     key: leads() && now.info.on !== true && !!set && set.can_keep_key === true,
     agent: !myAgent(),
+    share: !!myAgent() && myAgent().shares === 'nothing',
     invite: leads() && now.people.length === 1,
     auto: !!myAgent() && now.people.length > 1,
   };
@@ -383,7 +386,7 @@ function drawNext() {
     try { localStorage.setItem('hub-skipped', JSON.stringify([...skipped(), skipName(step)].slice(-100))); } catch (error) { $('next').hidden = true; return; }   // asked again, then
     drawNext();
   }, 'link');
-  const parts = { key: keyPart, agent: agentPart, invite: invitePart, auto: autoPart }[step]();
+  const parts = { key: keyPart, agent: agentPart, share: sharePart, invite: invitePart, auto: autoPart }[step]();
   put($('next'), parts, el('div', { class: 'row' }, skip));
 }
 
@@ -417,8 +420,18 @@ function agentPart() {
   return [
     el('h2', { class: 'h2' }, 'Connect your project folder'),
     el('p', { class: 'small muted' }, 'So others can see what you are doing without asking you. It only reads that one folder, and skips passwords and keys. '
+      + 'Nothing is shared until you say so: it first shows you what is in there. '
       + 'Lines that match a question go to this hub, and to Anthropic' + (lead ? ' on ' + lead + '’s key' : '') + ' to write the answer.'),
     box,
+  ];
+}
+/** The names of files stay on the owner's computer, so the choice is made there and not on this page. */
+function sharePart() {
+  return [
+    el('h2', { class: 'h2' }, 'Choose what to share'),
+    el('p', { class: 'small muted' }, 'Your folder is connected, and nothing in it is shared yet. Paste this in Terminal to see what teammates could ask about. '
+      + 'Then share all of it, some of it, or nothing.'),
+    copyable('~/.local/bin/pingless share --project ' + now.project),
   ];
 }
 function autoPart() {
@@ -633,8 +646,11 @@ function projectForm() {
 function folderPart() {
   const agent = myAgent();
   if (!agent) return part('', agentPart());
+  const shares = { all: 'all of it is shared', some: 'part of it is shared', nothing: 'nothing is shared' }[agent.shares] || 'online';
   return part('Your folder',
-    el('p', {}, el('span', { class: 'said' }, text(agent.folder, 64)), el('span', { class: 'muted' }, ' · online, ' + many(Number(agent.files) || 0, 'file'))),
+    el('p', {}, el('span', { class: 'said' }, text(agent.folder, 64)), el('span', { class: 'muted' }, ' · ' + shares + (agent.shares === 'nothing' ? '' : ', ' + many(Number(agent.files) || 0, 'file')))),
+    drawer('Choose what to share', async () => [el('p', { class: 'small muted' }, 'Paste this in Terminal to see what is in the folder and what is shared now. The list stays on your computer.'),
+      copyable('~/.local/bin/pingless share --project ' + now.project)]),
     drawer('What people asked your agent', async () => {
       const asked = list(await api('/api/history')).filter((e) => e.owner === now.me && e.asker !== now.me && e.project === now.project).slice(-30).reverse();
       return asked.length ? el('ul', {}, asked.map((e) => el('li', { class: 'source' }, el('p', { class: 'muted' }, cap(text(e.asker, 64)) + ' · ' + when(e.time)), el('p', { class: 'said' }, text(e.question, 500)))))

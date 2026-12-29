@@ -510,7 +510,27 @@ def one_message_joins(kind: str, whom: str, token: str, connect_code, hub: Runni
             connect += ('--name', 'dana')
         joined = run(*connect)
         check(f'{kind}: the command connects the folder, as the person invited', joined.returncode == 0
-              and joined.stdout.startswith(f"Set up as dana's agent on {SHARED}."), joined)
+              and joined.stdout.startswith(f'Connected as dana on {SHARED}.'), joined)
+        check(f'{kind}: nothing is shared at first, and the list says what could be', f'Shared with {SHARED} now: nothing.' in joined.stdout
+              and '\n    notes.md\n' in joined.stdout and ' share --all' in joined.stdout, joined)
+        if kind == 'passwords':  # the stand-in for Tailscale passes on calls, not open lines
+            agent = subprocess.Popen([PROGRAM, 'run'], env=env, cwd=home, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                agent.stdout.readline()  # it is online
+                ask_dana = lambda: coding_agent(lead_base, token, ('ask_teammate', {'project': SHARED, 'teammate': 'dana', 'question': 'Are import retries done?'}))[0]  # noqa: E731
+                closed = ask_dana()
+                check(f'{kind}: until then a question is told so, and that it is not a no', 'shares nothing' in closed[1] and 'not a no' in closed[1]
+                      and 'half done' not in closed[1], closed)
+                chosen = run('share', 'notes.md', place=folder)
+                opened = ask_dana()
+                check(f'{kind}: what dana shares is answered from at once', chosen.returncode == 0 and f'Shared with {SHARED} now: notes.md. That is 1 file.' in chosen.stdout
+                      and 'Import retries are half done.' in opened[1], (chosen, opened))
+                stopped = run('share', '--nothing', '--project', SHARED, place=Path(home))
+                closed = ask_dana()
+                check(f'{kind}: ...and no longer once it is not', stopped.returncode == 0 and 'shares nothing' in closed[1] and 'half done' not in closed[1], (stopped, closed))
+            finally:
+                agent.terminate()
+                agent.wait()
         again = run(*connect)
         check(f'{kind}: ...once: the folder is taken now, and the code is never repeated', again.returncode == 1 and f'connected to "{SHARED}" already' in again.stderr
               and command[1] not in joined.stdout + joined.stderr + again.stdout + again.stderr, again)

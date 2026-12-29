@@ -4,8 +4,9 @@
 //! one connection the hub sends questions and the agent sends back findings.
 //!
 //!   hub -> agent   {"type":"ask","id":"…","from":"ben","mode":"ask"|"check","question":"…"}
-//!   agent -> hub   {"type":"hello","agent":"…","folder":"…","files":212,"never_read":3}
-//!   agent -> hub   {"type":"answer","id":"…","status":"found"|"nothing","findings":[…],"left_out":0}
+//!   agent -> hub   {"type":"hello","agent":"…","folder":"…","files":212,"never_read":3,
+//!                   "shares":"all"|"some"|"nothing","shares_id":"…"}
+//!   agent -> hub   {"type":"answer","id":"…","status":"found"|"nothing"|"private","findings":[…],"left_out":0}
 //!
 //! When the owner has given a model key, an answer with findings may also carry
 //!   "written": {"text":"…","cites":[1,3],"model":"…"}
@@ -19,14 +20,15 @@
 //! and it is given little room: a small message size, and a pace.
 
 use crate::address;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::filter;
 use crate::limits::{Pace, Verdict};
 use crate::model::Writer;
-use crate::search;
+use crate::search::{self, Reach};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Read};
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
@@ -324,18 +326,17 @@ impl std::fmt::Display for KeyRefused {
 impl std::error::Error for KeyRefused {}
 
 /// Stay connected until the hub refuses this agent. Reconnects with a growing pause.
-/// With a `writer`, answers that have findings also get a written answer.
-pub fn run(config: &Config, mut writer: Option<Writer>) -> Result<()> {
+/// With a `writer`, answers that have findings also get a written answer. `file` holds these settings:
+/// what is shared is read from it again before every answer.
+pub fn run(config: &Config, file: &Path, mut writer: Option<Writer>) -> Result<()> {
     address::check_hub(&config.hub)?;
     // Kept across reconnects, so dropping the line does not reset the count.
     let mut pace = Pace::new(QUESTIONS_A_MINUTE, Duration::from_secs(60));
     let mut pause = 1;
-    // Office files take a while the first time. Read now, they are ready before the first question.
-    let (folder, skip) = (config.folder.clone(), config.skip.clone());
-    std::thread::spawn(move || search::read_ahead(&folder, &skip, Duration::from_secs(600)));
+    read_ahead(config, &Reach { skip: config.skip.clone(), share: config::sharing(file).0 });
     loop {
         let online_since = Instant::now();
-        let (why, at_least) = match session(config, writer.as_mut(), &mut pace) {
+        let (why, at_least) = match session(config, file, writer.as_mut(), &mut pace) {
             Ok(Ended::Refused) => return Err(KeyRefused.into()),
             Ok(Ended::Dropped(why)) => (why, 0),
             Ok(Ended::Flooded) => {
@@ -354,7 +355,29 @@ pub fn run(config: &Config, mut writer: Option<Writer>) -> Result<()> {
     }
 }
 
-fn session(config: &Config, mut writer: Option<&mut Writer>, pace: &mut Pace) -> Result<Ended> {
+/// Office files take a while the first time. Read now, they are ready before the first question.
+fn read_ahead(config: &Config, reach: &Reach) {
+    let (folder, reach) = (config.folder.clone(), reach.clone());
+    std::thread::spawn(move || search::read_ahead(&folder, &reach, Duration::from_secs(600)));
+}
+
+fn hello(config: &Config, reach: &Reach, id: &str) -> (String, search::Survey) {
+    let seen = search::survey(&config.folder, reach);
+    let folder = config.folder.file_name().map(|name| one_line(&name.to_string_lossy(), MAX_NAME_CHARS));
+    let folder = folder.filter(|name| !name.is_empty()).unwrap_or_else(|| "project".to_string());
+    let hello = json!({
+        "type": "hello",
+        "agent": concat!("pingless/", env!("CARGO_PKG_VERSION")),
+        "folder": folder,
+        "files": seen.files,
+        "never_read": seen.never_read.len(),
+        "shares": reach.word(),
+        "shares_id": id,
+    });
+    (hello.to_string(), seen)
+}
+
+fn session(config: &Config, file: &Path, mut writer: Option<&mut Writer>, pace: &mut Pace) -> Result<Ended> {
     address::check_hub(&config.hub)?;
     let mut request = ws_url(&config.hub).into_client_request()?;
     request
@@ -380,25 +403,17 @@ fn session(config: &Config, mut writer: Option<&mut Writer>, pace: &mut Pace) ->
         _ => {}
     }
 
-    let seen = search::survey(&config.folder, &config.skip);
-    let folder = config.folder.file_name().map(|name| one_line(&name.to_string_lossy(), MAX_NAME_CHARS));
-    let folder = folder.filter(|name| !name.is_empty()).unwrap_or_else(|| "project".to_string());
-    socket.send(Message::text(
-        json!({
-            "type": "hello",
-            "agent": concat!("pingless/", env!("CARGO_PKG_VERSION")),
-            "folder": folder,
-            "files": seen.files,
-            "never_read": seen.never_read.len(),
-        })
-        .to_string(),
-    ))?;
+    let mut sharing = config::sharing(file);
+    let mut reach = Reach { skip: config.skip.clone(), share: sharing.0.clone() };
+    let (words, seen) = hello(config, &reach, &sharing.1);
+    socket.send(Message::text(words))?;
     // The two names first came from a hub, and a folder can be called anything.
     println!(
-        "{}{}'s agent on {}: reading {} ({} files, {} never read)",
+        "{}{}'s agent on {}: shares {} of {} ({} files, {} never read)",
         crate::service::ONLINE,
         one_line(&config.member, MAX_NAME_CHARS),
         one_line(&config.project, MAX_NAME_CHARS),
+        reach.word(),
         filter::plain(&config.folder.to_string_lossy()),
         seen.files,
         seen.never_read.len()
@@ -406,7 +421,19 @@ fn session(config: &Config, mut writer: Option<&mut Writer>, pace: &mut Pace) ->
 
     let mut last_heard = Instant::now();
     loop {
-        let message = match socket.read() {
+        let read = socket.read();
+        // Looked at after every message, and a ping comes every 20 seconds. The hub hears of a change before
+        // it gets another answer, so that it can let go of what was shared before.
+        let now = config::sharing(file);
+        if now != sharing {
+            sharing = now;
+            reach.share = sharing.0.clone();
+            let (words, seen) = hello(config, &reach, &sharing.1);
+            socket.send(Message::text(words))?;
+            read_ahead(config, &reach);
+            println!("now shares {} ({} files)", reach.word(), seen.files);
+        }
+        let message = match read {
             Ok(message) => message,
             Err(WsError::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if last_heard.elapsed() > SILENCE_LIMIT {
@@ -441,7 +468,13 @@ fn session(config: &Config, mut writer: Option<&mut Writer>, pace: &mut Pace) ->
         let asked = if request["mode"] == "check" { "checked" } else { "asked" };
 
         let (found, note) = match pace.next(Instant::now()) {
-            Verdict::Look => (search::answer(&config.folder, &config.skip, &question), String::new()),
+            // Not "nothing found": that would read as "nobody is doing this".
+            Verdict::Look if reach.share.is_empty() => {
+                println!("{from} {asked}: {question:?} -> nothing is shared");
+                socket.send(Message::text(json!({ "type": "answer", "id": id, "status": "private", "findings": [], "left_out": 0 }).to_string()))?;
+                continue;
+            }
+            Verdict::Look => (search::answer(&config.folder, &reach, &question), String::new()),
             Verdict::Refuse => {
                 (search::Answer::nothing(), format!(", not looked into: over {QUESTIONS_A_MINUTE} questions a minute"))
             }
@@ -480,7 +513,6 @@ pub mod tests {
     use crate::model::tests::Canned;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread;
@@ -500,11 +532,19 @@ pub mod tests {
             project: "acme-pilot".into(),
             folder: folder.to_path_buf(),
             skip: Vec::new(),
+            share: vec![".".into()],
+            share_id: String::new(),
             model: None,
         }
     }
 
     /// No limit worth the name, for tests that are not about the limit.
+    /// A session with these settings kept in a file, as they are outside a test.
+    fn go(config: &Config, writer: Option<&mut Writer>, pace: &mut Pace) -> Result<Ended> {
+        let dir = tempfile::tempdir().unwrap();
+        session(config, &config::save(dir.path(), config).unwrap(), writer, pace)
+    }
+
     fn unhurried() -> Pace {
         Pace::new(1000, Duration::from_secs(60))
     }
@@ -552,7 +592,7 @@ pub mod tests {
             (key, path, hello, answer)
         });
 
-        let ended = session(&settings(address, dir.path()), None, &mut unhurried()).unwrap();
+        let ended = go(&settings(address, dir.path()), None, &mut unhurried()).unwrap();
         assert!(matches!(ended, Ended::Dropped(_)));
         let (key, path, hello, answer) = hub.join().unwrap();
 
@@ -561,7 +601,8 @@ pub mod tests {
         let folder = dir.path().file_name().unwrap().to_str().unwrap();
         assert_eq!(
             hello,
-            json!({"type": "hello", "agent": concat!("pingless/", env!("CARGO_PKG_VERSION")), "folder": folder, "files": 1, "never_read": 1})
+            json!({"type": "hello", "agent": concat!("pingless/", env!("CARGO_PKG_VERSION")), "folder": folder, "files": 1, "never_read": 1,
+                   "shares": "all", "shares_id": ""})
         );
         assert_eq!(keys(&answer), ["findings", "id", "left_out", "status", "type"]);
         assert_eq!((&answer["type"], &answer["id"], &answer["status"], &answer["left_out"]),
@@ -583,7 +624,7 @@ pub mod tests {
             };
             assert!(tungstenite::accept_hdr(stream, refuse).is_err());
         });
-        let ended = session(&settings(address, dir.path()), None, &mut unhurried()).unwrap();
+        let ended = go(&settings(address, dir.path()), None, &mut unhurried()).unwrap();
         hub.join().unwrap();
         assert!(matches!(ended, Ended::Refused));
     }
@@ -605,12 +646,68 @@ pub mod tests {
             while socket.read().is_ok() {}
             answers
         });
-        session(&settings(address, folder), writer, pace).unwrap();
+        go(&settings(address, folder), writer, pace).unwrap();
         hub.join().unwrap()
     }
 
     fn ask(id: &str, from: &str, question: &str) -> Value {
         json!({"type": "ask", "id": id, "from": from, "mode": "ask", "question": question})
+    }
+
+    #[test]
+    fn what_is_shared_changes_while_online_and_nothing_shared_is_not_a_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("work");
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        std::fs::write(folder.join("docs/plan.md"), "Rate limit on the import API: tried nginx\n").unwrap();
+        std::fs::write(folder.join("notes.md"), "Rate limit on the import API: my own view\n").unwrap();
+        let (listener, address) = local_hub();
+        let shares = |share: &[&str], id: &str| Config {
+            share: share.iter().map(|path| path.to_string()).collect(),
+            share_id: id.into(),
+            ..settings(address.clone(), &folder)
+        };
+        let (none, some) = (shares(&[], "a"), shares(&["docs"], "b"));
+        let file = config::save(dir.path(), &none).unwrap();
+        let (kept, later) = (dir.path().to_path_buf(), some.clone());
+        let hub = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let mut heard = Vec::new();
+            let question = "Has anyone tried rate limiting on the import API?";
+            for step in 0..5 {
+                if step == 1 || step == 3 {
+                    socket.send(Message::text(ask("q", "ben", question).to_string())).unwrap();
+                }
+                let words = loop {
+                    let message = socket.read().unwrap(); // the answer to a ping may come before or after
+                    if message.is_text() {
+                        break message;
+                    }
+                };
+                heard.push(serde_json::from_str::<Value>(words.to_text().unwrap()).unwrap());
+                if step == 1 {
+                    config::save(&kept, &later).unwrap();
+                    socket.send(Message::Ping(Vec::new().into())).unwrap();
+                }
+                if step == 3 {
+                    // Gone, and so is every permission in it.
+                    std::fs::remove_file(kept.join("acme-pilot.json")).unwrap();
+                    socket.send(Message::Ping(Vec::new().into())).unwrap();
+                }
+            }
+            socket.close(None).unwrap();
+            while socket.read().is_ok() {}
+            heard
+        });
+        session(&none, &file, None, &mut unhurried()).unwrap();
+        let heard = hub.join().unwrap();
+        let hello = |at: usize| (heard[at]["shares"].as_str().unwrap(), heard[at]["shares_id"].as_str().unwrap(), heard[at]["files"].as_u64().unwrap());
+        assert_eq!(hello(0), ("nothing", "a", 0));
+        assert_eq!((&heard[1]["status"], &heard[1]["findings"]), (&json!("private"), &json!([])));
+        assert_eq!(hello(2), ("some", "b", 1), "the hub hears of it before the next answer");
+        let found = heard[3]["findings"].as_array().unwrap();
+        assert_eq!((found.len(), &found[0]["path"]), (1, &json!("docs/plan.md")));
+        assert_eq!(hello(4), ("nothing", "", 0));
     }
 
     #[test]
@@ -686,7 +783,7 @@ pub mod tests {
             statuses
         });
         let mut two_a_minute = Pace::new(2, Duration::from_secs(60));
-        let ended = session(&settings(address, dir.path()), None, &mut two_a_minute).unwrap();
+        let ended = go(&settings(address, dir.path()), None, &mut two_a_minute).unwrap();
         assert!(matches!(ended, Ended::Flooded));
         // Two looked into, two refused, and then no more replies at all.
         assert_eq!(hub.join().unwrap(), ["found", "found", "nothing", "nothing"]);
@@ -705,7 +802,7 @@ pub mod tests {
             // True when the agent answered it all the same.
             std::iter::from_fn(|| socket.read().ok()).any(|message| message.is_text())
         });
-        let ended = session(&settings(address, dir.path()), None, &mut unhurried());
+        let ended = go(&settings(address, dir.path()), None, &mut unhurried());
         assert!(ended.is_err(), "the oversized message was read and handled");
         assert!(!hub.join().unwrap());
     }
@@ -728,8 +825,8 @@ pub mod tests {
             // Refused before anything is sent: none of these is ever dialled.
             let refused = claim(hub, "ABC-123", None, None).err().unwrap().to_string();
             assert!(refused.contains("must start with https://"), "{refused}");
-            assert!(session(&settings(hub.into(), dir.path()), None, &mut unhurried()).is_err());
-            let refused = run(&settings(hub.into(), dir.path()), None).unwrap_err().to_string();
+            assert!(go(&settings(hub.into(), dir.path()), None, &mut unhurried()).is_err());
+            let refused = run(&settings(hub.into(), dir.path()), Path::new("/nowhere"), None).unwrap_err().to_string();
             assert!(refused.contains("must start with https://"), "{refused}");
         }
     }
@@ -764,7 +861,7 @@ pub mod tests {
             };
             assert!(tungstenite::accept_hdr(stream, redirect).is_err());
         });
-        assert!(session(&settings(address, dir.path()), None, &mut unhurried()).is_err());
+        assert!(go(&settings(address, dir.path()), None, &mut unhurried()).is_err());
         hub.join().unwrap();
         over.store(true, Ordering::SeqCst);
         assert_eq!(listening.join().unwrap(), None, "the agent's key was sent on to another address");

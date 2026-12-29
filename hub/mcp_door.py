@@ -193,7 +193,7 @@ class Written(BaseModel):
 class Answer(BaseModel):
     """One teammate's agent's reply. Fields outside this shape are dropped."""
 
-    status: Literal['answered', 'nothing', 'saved', 'held', 'away', 'refused', 'slow_down']
+    status: Literal['answered', 'nothing', 'private', 'saved', 'held', 'away', 'refused', 'slow_down']
     to: str
     project: str
     as_of: str | None = Field(None, pattern=MOMENT, description='UTC time of the answer; absent when held or refused.')
@@ -281,7 +281,7 @@ def answer_from(raw: Any) -> Answer:
     # Never a count of what was held back, whatever Live says: such a count changes with the
     # question, so asking again and again could feel out a secret a piece at a time.
     answer.left_out = 0
-    if answer.status in ('held', 'away', 'refused', 'slow_down'):  # none of these carries an answer
+    if answer.status in ('private', 'held', 'away', 'refused', 'slow_down'):  # none of these carries an answer
         answer.as_of, answer.findings = None, []
     if answer.status != 'held':
         answer.id = None
@@ -341,6 +341,8 @@ def render_answer(answer: Answer, mark: str) -> list[str]:
             f'{who}: not asked. You are asking faster than the hub allows, so nothing was sent to {who}\'s agent '
             f'and nothing was returned. Ask again {wait}.'
         ]
+    if answer.status == 'private':
+        return [f'{who}: shares nothing from their folder, so nothing was looked at. That is not a no.']
     if answer.status == 'away':
         return [f'{who}: offline, no saved answer. Nobody looked.']
     if answer.status == 'held':
@@ -519,7 +521,11 @@ def render_check(
     ahead, ended, verdict, note, news, old = [], [], None, None, None, []
     if shared:
         ahead, ended, verdict, note, news, old = (shared[k] for k in ('ahead', 'ended', 'verdict', 'note', 'news', 'old'))
-    looked = answers  # everyone asked, whatever is shown of what they said
+    # Whoever shares nothing has not been looked at. That is their choice and stays so for a while, so it is said
+    # and is not a failure to tell the user about: what they are on is still on the shared list.
+    private = [a.to for a in answers if a.status == 'private']
+    answers = [a for a in answers if a.status != 'private']
+    looked = answers  # everyone else who was asked, whatever is shown of what they said
     if verdict:
         related = verdict['related']
         ahead, ended = ([one['item'] for one in related if one['type'] == kind] for kind in ('note', 'ended'))
@@ -536,14 +542,15 @@ def render_check(
     unreached = [a.to for a in looked if a.status in ('held', 'away')]
     nobody_looked = bool(looked) and len(unreached) == len(looked)
     listed = bool(ahead or ended)
-    if not looked and not listed:
+    if not looked and not listed and not private:
         lines = [f'There is nobody else on "{project}" yet.']
         lines += ['', *about, '', start + quiet] if about else []
         if not about:
             lines[0] += f' {start}{quiet}'
     else:
         lines = [
-            (f'Nobody looked: none of the agents on "{project}" could be reached.' if nobody_looked else
+            (f'Nobody else on "{project}" shares their folder yet, so nobody\'s folder was looked at.' if not looked else
+             f'Nobody looked: none of the agents on "{project}" could be reached.' if nobody_looked else
              (f'Checked {len(looked) - len(unreached)} of {len(looked)} teammates' if unreached else f'Checked {_plural(len(looked), "teammate")}')
              + f' on "{project}". '
              + (f'Related work reported by: {", ".join(found)}.' if found else
@@ -563,6 +570,8 @@ def render_check(
             lines += ['', f'Lines found but judged to be other work: {", ".join(others)}.']
         if unreached:
             lines += ['', f'Not reached: {", ".join(unreached)}. So this does not show that nobody is on it.']
+        if private and looked:
+            lines += ['', f'Sharing nothing from their folder: {", ".join(private)}. So this does not show what they have.']
         if about:
             lines += ['', *about]
         tell = 'tell the user in one or two sentences before you start: who, what they have done, and where it is written'

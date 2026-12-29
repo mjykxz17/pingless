@@ -3,6 +3,7 @@
 //!
 //! The owner's model key is not kept here, in any form (see keychain.rs).
 
+use crate::search::Reach;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -21,9 +22,33 @@ pub struct Config {
     /// Extra files or folders to leave out, as glob patterns.
     #[serde(default)]
     pub skip: Vec<String>,
+    /// What teammates may ask about: files and folders inside the folder, "." for all of it, and nothing when
+    /// empty, which is how a new connection starts. A file from before there was a choice has no such field:
+    /// its owner connected the whole folder, and that stays as it was.
+    #[serde(default = "whole")]
+    pub share: Vec<String>,
+    /// Changes with every `pingless share`, so that the hub can tell which earlier answers are from before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub share_id: String,
     /// The model that writes answers, when it is not the usual one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+fn whole() -> Vec<String> {
+    vec![".".into()]
+}
+
+impl Config {
+    pub fn reach(&self) -> Reach {
+        Reach { skip: self.skip.clone(), share: self.share.clone() }
+    }
+}
+
+/// What is shared now: `pingless share` changes the file while the agent runs. If it cannot be read, nothing is.
+pub fn sharing(file: &Path) -> (Vec<String>, String) {
+    let read = fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<Config>(&text).ok());
+    read.map_or_else(Default::default, |config| (config.share, config.share_id))
 }
 
 pub fn dir(given: Option<PathBuf>) -> Result<PathBuf> {
@@ -75,7 +100,10 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
 pub fn save(dir: &Path, config: &Config) -> Result<PathBuf> {
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = file_for(dir, &config.project)?;
-    write_private(&path, &(serde_json::to_string_pretty(config)? + "\n"))?;
+    // The running agent reads this file too, and must never find half of it.
+    let fresh = path.with_extension("json.new");
+    write_private(&fresh, &(serde_json::to_string_pretty(config)? + "\n"))?;
+    fs::rename(&fresh, &path).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
 }
 
@@ -132,6 +160,8 @@ mod tests {
             project: project.into(),
             folder: PathBuf::from("/somewhere/project"),
             skip: vec!["drafts/".into()],
+            share: whole(),
+            share_id: String::new(),
             model: None,
         }
     }
@@ -176,12 +206,28 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let mut fields: Vec<&String> = saved.as_object().unwrap().keys().collect();
         fields.sort();
-        assert_eq!(fields, ["folder", "hub", "member", "project", "skip", "token"]);
+        assert_eq!(fields, ["folder", "hub", "member", "project", "share", "skip", "token"]);
         assert_eq!(load(dir.path(), None).unwrap().model, None);
 
         let chosen = Config { model: Some("claude-sonnet-5-5".into()), ..sample("acme-pilot") };
         save(dir.path(), &chosen).unwrap();
         assert_eq!(load(dir.path(), None).unwrap().model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn what_is_shared_is_read_again_and_nothing_is_when_it_cannot_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(dir.path(), &Config { share: vec!["docs".into()], share_id: "a1".into(), ..sample("acme-pilot") }).unwrap();
+        assert_eq!(sharing(&path), (vec!["docs".to_string()], "a1".to_string()));
+        // From before there was a choice: the whole folder was connected, and stays so.
+        let mut old: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().retain(|field, _| !field.starts_with("share"));
+        fs::write(&path, old.to_string()).unwrap();
+        assert_eq!(sharing(&path), (vec![".".to_string()], String::new()));
+        fs::write(&path, "{").unwrap();
+        assert_eq!(sharing(&path), (Vec::new(), String::new()));
+        fs::remove_file(&path).unwrap();
+        assert!(sharing(&path).0.is_empty());
     }
 
     #[test]

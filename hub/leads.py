@@ -35,7 +35,9 @@ use. Otherwise tell me which folder this is, and run this there:
     curl -fsSL {url}/install | sh -s -- {code}
 
 What it does: installs one small program (~/.local/bin/pingless) that starts when I log in. It reads this folder only \
-and never changes it. When a teammate asks about the work here, the lines that match go to our hub, and may go to \
+and never changes it. Nothing in it is shared at first: the program lists what teammates could ask about. Show me that \
+list, ask me whether to share all of it, only some of it or nothing for now, and then run the command it gives for what I \
+chose. Do not choose for me. Once something is shared, when a teammate asks about the work here, the lines that match go to our hub, and may go to \
 Anthropic to write the answer. It leaves out what looks like a password or key. It also adds two steps to my \
 Claude Code and Codex settings, at the start of a session and before each message, so they check with the team before new \
 work and tell me what teammates left for me. It never reads my messages. Claude Code may run `pingless check`, `ask`, `done` \

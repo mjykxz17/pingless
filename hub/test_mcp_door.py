@@ -684,6 +684,13 @@ def rendering() -> None:
     found = answer_from({'status': 'answered', 'to': 'ben', 'project': 'acme-pilot', 'as_of': '2026-12-01T03:04:05Z', 'findings': [FILE]})
     nothing = answer_from({'status': 'nothing', 'to': 'ben', 'project': 'acme-pilot'})
     away = answer_from({'status': 'away', 'to': 'ben', 'project': 'acme-pilot'})
+    private = answer_from({'status': 'private', 'to': 'chloe', 'project': 'acme-pilot'})
+    closed = '\n'.join(render_check('acme-pilot', [private]))
+    check('check: a team that shares nothing yet is not "nobody is on it", and nothing to bother the user with',
+          'Nobody else on "acme-pilot" shares their folder yet' in closed and 'could not check with the team' not in closed and 'no need to mention' in closed, closed)
+    both = '\n'.join(render_check('acme-pilot', [away, private]))
+    check('check: with someone away as well, both are said', 'could be reached' in both and 'Sharing nothing from their folder: chloe.' in both
+          and 'could not check with the team' in both, both)
     for label, answers in (('related work', [found]), ('no related work', [nothing]), ('nobody reached', [away]), ('nobody else', [])):
         without, plain = render_check('acme-pilot', answers), render_check('acme-pilot', answers, EMPTY_BRIEF)
         whole = render_check('acme-pilot', answers, brief)

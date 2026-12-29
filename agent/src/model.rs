@@ -346,7 +346,7 @@ pub mod tests {
     fn one_finding() -> (tempfile::TempDir, Answer) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.md"), "# Notes\nRate limit on the import API: tried nginx, 20 requests a second held.\n").unwrap();
-        let found = search::answer(dir.path(), &[], QUESTION);
+        let found = search::answer(dir.path(), &search::Reach::whole(), QUESTION);
         assert_eq!(found.findings.len(), 1);
         (dir, found)
     }

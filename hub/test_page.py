@@ -397,6 +397,13 @@ def small_and_dark(chrome, hub: Running) -> None:
         shows(f'phone, {scheme}: the open invite', step.locator('.invites li').first, 'Ben')
         check(f'phone, {scheme}: the invite fits', alex.fits())
         alex.shot(f'phone-{scheme}-invite')
+        # A folder that shares nothing: choosing comes before inviting, and Settings says how it is.
+        alex.page.route('**/api/agents?*', partial(answered, [{'member': 'alex', 'online': True, 'folder': 'acme', 'files': 0, 'shares': 'nothing'}]))
+        alex.page.reload()
+        shows(f'phone, {scheme}: choosing what to share is the next step', step, 'Choose what to share')
+        shows(f'phone, {scheme}: with the line for it', step.locator('pre'), 'pingless share --project')
+        check(f'phone, {scheme}: the choice fits', alex.fits())
+        alex.shot(f'phone-{scheme}-share')
         # With nothing done yet, "Not now" brings the step after it: no key and no folder still leaves inviting.
         plain['settings']['can_keep_key'] = True
         alex.page.route('**/api/main?*', partial(answered, {**plain, 'on': False}))

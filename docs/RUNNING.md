@@ -19,7 +19,7 @@ open http://127.0.0.1:9000/dashboard       # sign in with the demo token demo-ch
 curl -s -X POST http://127.0.0.1:9000/api/connect-code \
   -H 'Authorization: Bearer demo-ben-token' -H 'Content-Type: application/json' \
   -d '{"project":"acme-pilot"}'
-agent/target/release/pingless connect <code> --folder samples/ben
+agent/target/release/pingless connect <code> --folder samples/ben    # answer y to share it
 ```
 
 Now ask, as Chloe, "Has anyone tried rate limiting?" Without a model key you
@@ -31,6 +31,27 @@ To see what an agent would say with no hub at all:
 ```sh
 agent/target/release/pingless try "rate limiting" --folder samples/ben
 ```
+
+### Choose what is shared
+
+A folder you connect shares nothing until you say so. `pingless share` lists what
+teammates could ask about: folders, how many files, names worth a look first, and
+what never goes out. The list stays on your computer.
+
+```sh
+pingless share                    # look, and change nothing
+pingless share --all              # the whole folder, and its commit messages
+pingless share docs notes.md      # only these
+pingless share --nothing          # stop sharing; the folder stays connected
+```
+
+- Each choice replaces the one before. New files in what is shared are shared too.
+- It holds from the agent's next answer on. The hub drops the answers it had saved
+  from before, as soon as your agent is online. What a teammate was already told
+  stays with them.
+- Until you share something, teammates are told that you share nothing, never that
+  nothing was found. You can still ask, and your checks still go on the shared list.
+- With a teammate's message, your coding agent shows you the list and asks you.
 
 ### Let your coding agent check by itself
 
@@ -156,7 +177,8 @@ curl -fsSL https://hub.example.com/install | sh -s -- <code>
 
 That installs `~/.local/bin/pingless`, checks it against the hub's checksum,
 puts them on the project, connects the folder, turns the automatic check on and
-keeps the agent running, also after a restart. The code works once, for 3 days.
+keeps the agent running, also after a restart. Then their coding agent shows them
+what is in the folder and asks what to share. The code works once, for 3 days.
 `~/.local/bin/pingless remove <project>` stops it and disconnects the folder; the
 program itself stays in `~/.local/bin`, and you take the person off the project on
 the page. That also cancels the project's open invites. A folder belongs to one
@@ -210,6 +232,8 @@ if nothing was found.
 
 ## What keeps it safe
 
+- **Nothing is shared until its owner says so**, and the owner's own computer keeps
+  to it, not the hub.
 - **An agent reads one folder and changes nothing.** Files such as `.env`, keys and
   anything under `secrets/` are never opened. Lines that look like a password,
   a key or an access code are never quoted, nor is what stands under a heading, a
@@ -238,7 +262,7 @@ if nothing was found.
 - **Keys and passwords:** passwords are kept as slow hashes (scrypt); sessions,
   tokens and agent keys as SHA-256; model keys encrypted.
 
-**Before you connect a folder, look through it.** The agent knows the usual
+**Before you share a folder, look through it.** The agent knows the usual
 shapes of keys, passwords and access codes, also in ordinary sentences and
 tables. It cannot tell that a sentence is confidential: a salary or a client's
 name is quoted like anything else. A written answer can also be wrong: the
@@ -249,7 +273,7 @@ sources are there to be read.
 | Path | What it is |
 |---|---|
 | `docs/PROTOCOL.md` | The messages between agents and the hub, and the rules both keep. |
-| `agent/` | The agent (Rust). `auto.rs` turns the automatic check on and off. `filter.rs` is what it never reads or sends, `search.rs` how it finds answers, `office.rs` how it reads documents, `link.rs` its line to the hub. |
+| `agent/` | The agent (Rust). `auto.rs` turns the automatic check on and off. `share.rs` is what its owner shares, `filter.rs` what it never reads or sends, `search.rs` how it finds answers, `office.rs` how it reads documents, `link.rs` its line to the hub. |
 | `hub/hub.py` | The hub (Python): who is calling, and every route. |
 | `hub/live.py` | Passing questions on, checking answers, saved answers, limits. |
 | `hub/rules.py`, `secret_lines.json` | The hub's own check for secrets; examples that it and `filter.rs` must judge alike. |
